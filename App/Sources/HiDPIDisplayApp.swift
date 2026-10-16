@@ -31,10 +31,9 @@ func debugLog(_ message: String) {
 func isOurVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
     let vendor = CGDisplayVendorNumber(displayID)
     let model = CGDisplayModelNumber(displayID)
-    let serial = CGDisplaySerialNumber(displayID)
     if vendor == 0x1234 { return true }
     if vendor == 0x0610 && model == 0x0F93 && CGDisplayIsBuiltin(displayID) == 0 { return true }
-    return serial == 0x4731 || (serial >= 0x4860 && serial <= 0x4880)
+    return false
 }
 
 // MARK: - Launch Agent Manager
@@ -855,9 +854,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "HiDPI Display")
         }
 
-        if UserDefaults.standard.object(forKey: kEnableNotchMenuBarKey) == nil && UserDefaults.standard.object(forKey: "enableWideMenuBar") != nil {
-            UserDefaults.standard.set(UserDefaults.standard.bool(forKey: "enableWideMenuBar"), forKey: kEnableNotchMenuBarKey)
-        }
         VirtualDisplayManager.shared().notchMenuBarEnabled = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
 
         // Restore wasDisconnected state from UserDefaults (persists across restart)
