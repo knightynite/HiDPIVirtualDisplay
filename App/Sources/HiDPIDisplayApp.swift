@@ -5,6 +5,7 @@
 import SwiftUI
 import AppKit
 import CoreGraphics
+import Security
 
 func debugLog(_ message: String) {
     NSLog("HiDPI: %@", message)
@@ -568,7 +569,17 @@ class UpdateChecker {
         // Show download progress
         StatusWindowController.shared.show(message: "Downloading update...")
 
-        guard let url = URL(string: dmgAsset.browserDownloadUrl) else { return }
+        // Only fetch from GitHub over HTTPS. The release JSON is data from the
+        // network, so the asset URL it carries is not trusted on its own.
+        guard let url = URL(string: dmgAsset.browserDownloadUrl),
+              url.scheme == "https",
+              let host = url.host,
+              host == "github.com" || host == "objects.githubusercontent.com" else {
+            StatusWindowController.shared.hide()
+            debugLog("Update rejected: asset URL is not a GitHub HTTPS URL: \(dmgAsset.browserDownloadUrl)")
+            showError("The update's download link does not point at GitHub, so it was not downloaded.")
+            return
+        }
 
         let downloadTask = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
             DispatchQueue.main.async {
@@ -597,6 +608,19 @@ class UpdateChecker {
 
                     debugLog("Downloaded to: \(destURL.path)")
 
+                    // Refuse to open anything that is not signed by the release
+                    // certificate. A compromised release or a redirected
+                    // download then fails closed instead of reaching the user.
+                    if let problem = UpdateChecker.signatureProblem(at: destURL) {
+                        debugLog("Update rejected: \(problem)")
+                        try? FileManager.default.removeItem(at: destURL)
+                        self?.showError("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Download the update from the releases page instead.")
+                        if let page = URL(string: release.htmlUrl) {
+                            NSWorkspace.shared.open(page)
+                        }
+                        return
+                    }
+
                     // Open the DMG
                     NSWorkspace.shared.open(destURL)
 
@@ -609,6 +633,29 @@ class UpdateChecker {
             }
         }
         downloadTask.resume()
+    }
+
+    /// Team ID on every G9 Helper release signature. A fork that signs with
+    /// its own Developer ID changes this constant and ships its own releases.
+    static let releaseTeamID = "D76ZAFG74A"
+
+    /// Returns nil when the file at `url` carries a valid Developer ID
+    /// signature from `releaseTeamID`. Otherwise returns a short reason.
+    /// Works on the DMG itself, which create-dmg.sh signs before notarizing.
+    static func signatureProblem(at url: URL) -> String? {
+        var staticCode: SecStaticCode?
+        let created = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
+        guard created == errSecSuccess, let code = staticCode else {
+            return "no code signature, status \(created)"
+        }
+        let text = "anchor apple generic and certificate leaf[subject.OU] = \"\(releaseTeamID)\"" as CFString
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(text, [], &requirement) == errSecSuccess,
+              let req = requirement else {
+            return "could not build the signature requirement"
+        }
+        let checked = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), req)
+        return checked == errSecSuccess ? nil : "signature check failed, status \(checked)"
     }
 
     private func showInstallInstructions() {
@@ -1398,7 +1445,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let bundlePath = Bundle.main.bundlePath
         let task = Process()
         task.launchPath = "/bin/sh"
-        task.arguments = ["-c", "for i in $(seq 1 40); do /usr/bin/pgrep -x HiDPIDisplay >/dev/null || break; /bin/sleep 0.5; done; /bin/sleep 5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null || /usr/bin/open \"\(bundlePath)\""]
+        // The bundle path is passed as $0, not spliced into the script, so a
+        // path containing shell syntax cannot change what the script does.
+        task.arguments = ["-c", "for i in $(seq 1 40); do /usr/bin/pgrep -x HiDPIDisplay >/dev/null || break; /bin/sleep 0.5; done; /bin/sleep 5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null || /usr/bin/open \"$0\"", bundlePath]
         task.launch()
 
         // Run the same teardown applicationWillTerminate would (exit() bypasses

@@ -98,6 +98,17 @@ rm -rf "${DMG_DIR}"
 DMG_FILE="${BUILD_DIR}/${DMG_NAME}.dmg"
 echo "DMG created: ${DMG_FILE}"
 
+# Sign the DMG itself. The in-app updater verifies this signature against the
+# release Team ID before it opens a downloaded DMG, and refuses unsigned ones.
+SIGN_IDENTITY="${G9_SIGN_IDENTITY:-Developer ID Application: al najafi (D76ZAFG74A)}"
+if security find-identity -v -p codesigning | grep -q "${SIGN_IDENTITY}"; then
+    echo "Signing the DMG with: ${SIGN_IDENTITY}"
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_FILE}"
+    codesign --verify --strict --verbose=2 "${DMG_FILE}"
+else
+    echo "Developer ID identity not found — the DMG stays unsigned and the in-app updater will reject it."
+fi
+
 # Notarize and staple the DMG as well, so the disk image itself opens without a
 # prompt. The app inside already carries its own ticket from the step above.
 if [ "${HAVE_NOTARY}" = "1" ]; then
