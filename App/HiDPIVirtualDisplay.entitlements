@@ -8,12 +8,8 @@
         <string>com.apple.windowserver.active</string>
     </array>
 
-    <!-- Allow unsigned executable memory (may be needed) -->
-    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-    <true/>
-
-    <!-- Disable library validation -->
-    <key>com.apple.security.cs.disable-library-validation</key>
-    <true/>
+    <!-- No hardened-runtime exceptions. The app has no JIT, and the only
+         library it loads at run time is Apple's own SkyLight framework,
+         which passes library validation. -->
 </dict>
 </plist>
