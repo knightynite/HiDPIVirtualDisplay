@@ -63,6 +63,22 @@ If your monitor supports HDR, G9 Helper can keep it enabled across logins and re
 
 If you make your external monitor the primary display (the one with the menu bar), macOS moves it back to the built-in screen after every sleep/wake. Open the menu, go to **Settings**, and turn on **Keep External as Main Display**. G9 Helper then re-asserts your external monitor as the main display whenever it sets up the mirror, including after waking from sleep. It is off by default.
 
+## Monitor and Diagnostics menus
+
+The app reads your monitor and your connection each time you open one of these submenus. They work with HiDPI on or off.
+
+**Monitor** holds the controls:
+
+- **Brightness, Contrast, Volume.** Sliders that set the monitor's own controls over DDC/CI. They appear only when the monitor answers. On the 57" G9 that means the Mac's built-in HDMI port. See Known issues for DisplayPort.
+
+**Diagnostics** holds the readout:
+
+- **Link.** The DisplayPort link rate and lane count that macOS negotiated, and the bit rate that link can carry. If the link trained on fewer lanes than the port has, the menu tells you to check the cable, dock or adapter. This is the negotiated rate. It is not a signal-quality test of the cable.
+- **Built-in HDMI.** macOS reports only the link inside the Mac, between the chip and its HDMI converter. It does not report the rate on the HDMI cable. The menu shows the monitor's own HDMI limit from its EDID.
+- **Pink flashes.** An estimate from your preset, refresh rate and chip, with the current GPU load. The app cannot detect the flashes, so treat this as guidance. The numbers behind it are under Troubleshooting.
+
+The same readout goes to `/tmp/g9helper.log` on a line that starts with `Monitor:`. Paste that line into a bug report.
+
 ## Resolution Presets
 
 ### Samsung G9 57" (7680x2160)
@@ -77,7 +93,8 @@ If you make your external monitor the primary display (the one with the menu bar
 | 5120x1440 | 1.5x | Recommended — best balance |
 | 4800x1350 | 1.6x | Slightly larger UI |
 | 4389x1234 | 1.75x | |
-| 3840x1080 | 2.0x | Larger text |
+| 3840x1080 | 2.0x | Larger text. The monitor's own mode, no mirror |
+| 5120x1440 at 1x | none | Not HiDPI. The monitor's own mode, no mirror |
 
 ### Samsung G9 49" (5120x1440)
 
@@ -120,8 +137,10 @@ cd /path/to/HiDPIVirtualDisplay/App
 - Refresh rate is auto-detected; if your monitor flickers, set it manually under Settings > Refresh Rate
 - Since 1.2.6, resolution wins over refresh rate. If your cable or port can't carry the panel's native resolution at the rate you picked, the app uses the fastest rate that *does* run at native instead of shrinking the desktop. Bandwidth-limited HDMI links hit this most often
 - Adaptive Sync (VRR) can stay enabled in the monitor's OSD, but the panel is always driven at a fixed rate while HiDPI is active — variable refresh isn't usable while mirroring a fixed-rate virtual display (it breaks the hardware cursor). If the monitor offers its top rate only as a variable mode, the app uses the fastest *fixed* rate at native resolution instead, which may be lower. Turning Adaptive Sync off in the OSD lets the app pick the panel's top fixed rate, as long as the link can carry it
-- Mirroring resamples unless the preset's framebuffer matches the panel exactly. On a 7680x2160 panel only the 3840x1080 (2.0x) preset is a 1:1 mirror; every other preset trades a little sharpness for smaller text
-- Monitor brightness can't be controlled from macOS on the 57" G9, and this app can't change that. The panel never answers DDC/CI through Apple's display path (EDID reads back fine, but every VCP code returns empty, and writes are ignored), so DisplayBuddy, MonitorControl, Lunar and m1ddc all fail the same way — they share the same private API. Use the monitor's OSD. The same panel does respond to DDC on Linux via `ddcutil`, so this is a macOS-side limitation
+- Every fractional preset mirrors a larger virtual display, and macOS scales it down to the panel. That trades a little sharpness for smaller text. The 2.0x presets and **5120x1440 at 1x** do not mirror: the app sets the monitor to one of its own modes and macOS remembers it
+- Pink flashes can appear with the fractional presets at 120 Hz. See Troubleshooting and [docs/pink-flashes.md](docs/pink-flashes.md)
+- On 1.2.7 and earlier the 2.0x preset did not hold on the base M5 and the base M6 I tested: the desktop falls back to 7680x2160 with very small text. Choose 3840x1080 in System Settings > Displays until the next version
+- Monitor controls (brightness, contrast, volume) depend on the connection. On the 57" G9 the panel answers DDC/CI over the Mac's built-in HDMI port, and it stays silent over DisplayPort and USB-C. I measured both on an M4 Max. Over DisplayPort the EDID reads back, but no control code gets an answer and the panel ignores writes, so use the monitor's OSD there. The same panel answers DDC over DisplayPort on Linux with `ddcutil`, so the DisplayPort limit is on the macOS side. I did not test USB-C to HDMI adapters
 
 ## Troubleshooting
 
@@ -133,13 +152,34 @@ cd /path/to/HiDPIVirtualDisplay/App
 
 **Flickering** — go to Settings > Refresh Rate and manually match your monitor (common with 165Hz/240Hz displays).
 
-**Pink boxes or flicker at 120 Hz on a base M4 or M5 MacBook Pro** — this is the link, not the app. Apple rates the base M4 and M5 for one external display at 8K 60 Hz or 5K 120 Hz, and their Thunderbolt ports output DisplayPort 1.4. A 7680x2160 panel at 120 Hz moves as many pixels per second as 8K at 60 Hz. At full color that needs about 48 Gbit/s, so it only fits over DisplayPort 1.4 or HDMI 2.1 with Display Stream Compression, and Apple does not list this mode for these chips. Every report so far (#11, #17, and one more on a base M4) cleared at 60 Hz. One of them used a short VESA-certified cable and still saw the boxes at 120 Hz, so a new cable may not fix it.
+**Pink flashes around moving UI, often when Spotlight opens** — earlier versions of this README blamed the cable. That was wrong. The flashes come from the mirror that macOS uses to show the virtual display on the monitor. Spotlight and a busy GPU both bring them out.
 
-If you want to try for 120 Hz anyway, connect directly with a short VESA-certified DisplayPort 1.4 HBR3 ("8K") USB-C to DisplayPort cable. On the HDMI port, use a certified Ultra High Speed HDMI cable. A DisplayPort 2.1 cable adds nothing, because the Mac still outputs DisplayPort 1.4. Otherwise set Settings > Refresh Rate to 60 Hz.
+I measured three Macs with a camera on a 57" G9 (November 2026, one run for each cell, Spotlight opened ten times):
 
-**Picture looks soft, or lower resolution than it should** — check `/tmp/g9helper.log` for the `Panel N: native ...` line. It prints the panel's native size and which refresh rates that panel actually offers at that size. If the rate you want isn't listed there, the link can't carry it at full resolution: try a different port or cable, or drop the rate. To rule out the mirror resample entirely, switch to the 3840x1080 (2.0x) preset, which mirrors 1:1 on a 7680x2160 panel.
+| Setting | Base M5 | Base M6 | M4 Max |
+|---------|---------|---------|--------|
+| 5120x1440 preset, 120 Hz, Spotlight only | 6 | 0 | 0 |
+| 5120x1440 preset, 120 Hz, GPU at 100% | 13 | 13 | 0 (see note) |
+| 4389x1234 preset, 120 Hz, GPU at 100% | 13 to 15 | 5 | 8 |
+| 5120x1440 preset, 60 Hz | 3 thin lines | 0 | 0 |
+| The monitor's own 3840x1080 HiDPI mode | 0 | 0 | 0 |
+| The monitor's own 5120x1440 mode at 1x | 0 | 0 | 0 |
 
-**Brightness / DDC tools can't see the monitor** — while a virtual display is active, utilities like m1ddc, MonitorControl and DisplayBuddy may not list the panel at all (`m1ddc display list` comes back empty). Quit G9 Helper and it shows up again. Brightness still won't work on the 57" G9 either way; see the note above. If brightness seems to drift on its own, turn off Eco Saving Plus in the OSD; the panel's adaptive backlight moves with screen content.
+Note: with the GPU at 100% the M4 Max delivered only about 20 new frames each second at 5120x1440, so there were few chances for a flash. An earlier single test on that Mac did show flashes there.
+
+What to do, most effective first:
+
+1. Use **3840x1080 (2.0x)** or **5120x1440 at 1x** in the menu. Both set the monitor to one of its own modes. No virtual display, no mirror, no flashes in my tests.
+2. Keep your fractional preset and set **Settings > Refresh Rate** to 60 Hz. This removed most flashes. A base M5 still showed a few thin lines.
+3. A smaller fractional preset did not help. A different cable did not help.
+
+There is no setting that keeps 120 Hz, HiDPI text and a fractional scale without flashes. The full results, the limits of the test and the other known issues are in [docs/pink-flashes.md](docs/pink-flashes.md).
+
+The **Diagnostics** menu shows an estimate for your current settings.
+
+**Picture looks soft, or lower resolution than it should** — check `/tmp/g9helper.log` for the `Panel N: native ...` line. It prints the panel's native size and which refresh rates that panel actually offers at that size. If the rate you want isn't listed there, the link can't carry it at full resolution: try a different port or cable, or drop the rate. To rule out the mirror resample entirely, switch to the 3840x1080 (2.0x) preset, which uses the monitor's own mode.
+
+**Brightness tools can't see the monitor** — while a virtual display is active, m1ddc, MonitorControl and DisplayBuddy may not list the panel at all (`m1ddc display list` comes back empty). G9 Helper's own **Monitor** menu is not affected, because it talks to the panel directly. If the Monitor menu says the controls are not available, the panel did not answer on that connection. See the note under Known issues. If brightness seems to drift on its own, turn off Eco Saving Plus in the OSD. The panel's adaptive backlight moves with the screen content.
 
 ## How it works
 
