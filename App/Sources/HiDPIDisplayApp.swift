@@ -729,6 +729,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Set when a preset was applied as one of the panel's own modes.
     var panelOwnModeNote: (display: CGDirectDisplayID, pointWidth: Int, pointHeight: Int, pixelWidth: Int, title: String)?
     private let kKeepHDREnabledKey = "keepHDREnabledBeta"  // Beta: keep HDR on the mirror target
+    private let kStreamBetaKey = "streamInsteadOfMirrorBeta"  // Experimental: show the virtual display with a screen stream, no mirror
+    /// True while the stream, not a mirror, puts the virtual display on the panel.
+    private var streamActive = false
+    /// The panel's own mode from before the stream changed it.
+    private var streamSavedPanelMode: CGDisplayMode?
     private let kKeepPrimaryDisplayKey = "keepExternalAsMainDisplay"  // Keep the external monitor as the main display (menu bar)
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
     private let kBoundMonitorModelKey = "boundMonitorModel"
@@ -1093,6 +1098,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard isActive, currentVirtualID != 0, displayIsOnline(currentVirtualID),
               let physical = findExternalDisplay() else {
             return false
+        }
+        if streamActive {
+            var healthy = false
+            if #available(macOS 14.0, *) {
+                healthy = StreamPresenter.shared.isHealthy && CGDisplayMirrorsDisplay(physical) == kCGNullDirectDisplay
+            }
+            if healthy { return true }
+            debugLog("Stream is not intact, changing to the mirror")
+            stopStream(restorePanel: false)
         }
         if CGDisplayMirrorsDisplay(physical) == currentVirtualID {
             return true
@@ -1497,6 +1511,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let manager = VirtualDisplayManager.shared()
 
         // Reset ALL mirroring to ensure clean state
+        stopStream(restorePanel: true)
         manager.resetAllMirroring()
 
         // Destroy our virtual display
@@ -1630,6 +1645,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         StatusWindowController.shared.show(message: "Restoring display configuration...")
 
         let manager = VirtualDisplayManager.shared()
+        stopStream(restorePanel: true)
         manager.resetAllMirroring()
         manager.destroyAllVirtualDisplays()
         currentVirtualID = 0
@@ -1668,6 +1684,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         debugLog("External display connected: \(hasExternalDisplay)")
 
         // Reset any existing mirroring that might be left over
+        stopStream(restorePanel: true)
         manager.resetAllMirroring()
 
         // Destroy any virtual displays from previous session
@@ -1877,6 +1894,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         hdrBetaItem.keyEquivalentModifierMask = [.option]
         hdrBetaItem.state = UserDefaults.standard.bool(forKey: kKeepHDREnabledKey) ? .on : .off
         settingsMenu.addItem(hdrBetaItem)
+
+        if #available(macOS 14.0, *) {
+            let streamItem = NSMenuItem(title: "Stream in Place of Mirror (Experimental)", action: #selector(toggleStreamBeta(_:)), keyEquivalent: "")
+            streamItem.target = self
+            streamItem.state = UserDefaults.standard.bool(forKey: kStreamBetaKey) ? .on : .off
+            streamItem.toolTip = "Shows the virtual display with a screen stream. No pink flashes in tests. Uses more GPU, needs Screen Recording permission, and shows about 100 updates each second."
+            settingsMenu.addItem(streamItem)
+        }
 
         settingsMenu.addItem(NSMenuItem.separator())
 
@@ -2284,6 +2309,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let manager = VirtualDisplayManager.shared()
 
         // Reset ALL mirroring to ensure clean state
+        stopStream(restorePanel: true)
         manager.resetAllMirroring()
 
         // Destroy our virtual display
@@ -2495,6 +2521,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
               CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
         debugLog("ERROR: mirror \(virtualID) -> \(externalID) is not attached after setup, undoing")
+        stopStream(restorePanel: true)
         let manager = VirtualDisplayManager.shared()
         manager.destroyVirtualDisplay(virtualID)
         currentVirtualID = 0
@@ -2614,8 +2641,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             boundPanelNativeWidth = panelWidth
             boundPanelNativeHeight = panelHeight
         }
+        if streamWanted() {
+            beginStream(virtualID: virtualID, externalID: externalID, rate: pinRate, generation: generation) { [weak self] ok in
+                guard let self = self, generation == self.setupGeneration else { return }
+                var success = ok
+                if !ok {
+                    success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: pinRate)
+                    debugLog("Stream not available, mirror result: \(success)")
+                }
+                self.finishSetup(success: success, virtualID: virtualID, externalID: externalID, config: config, pinRate: pinRate)
+            }
+            return
+        }
         let success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: pinRate)
         debugLog("Mirror result: \(success)")
+        finishSetup(success: success, virtualID: virtualID, externalID: externalID, config: config, pinRate: pinRate)
+    }
+
+    /// Bookkeeping after the virtual display is on the panel (mirror or stream), or after that failed.
+    func finishSetup(success: Bool, virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID, config: PresetConfig, pinRate: Double) {
+        let manager = VirtualDisplayManager.shared()
 
         // Setup is complete (whether successful or not)
         isSettingUp = false
@@ -2626,7 +2671,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             targetExternalDisplayID = externalID  // Track target for disconnect detection
             UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)  // Reset failure counter
             saveMonitorFingerprint(externalID)
-            scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate)
+            if !streamActive { scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate) }
             StatusWindowController.shared.updateStatus("HiDPI enabled: \(config.logicalWidth)x\(config.logicalHeight)")
             debugLog(">>> HiDPI setup complete, monitoring for disconnect")
             // Link, DDC and risk readout for bug reports. Delayed: the monitor
@@ -2679,6 +2724,144 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu()
     }
 
+    // MARK: - Stream in place of the mirror (experimental)
+
+    func streamWanted() -> Bool {
+        if #available(macOS 14.0, *) {
+            return UserDefaults.standard.bool(forKey: kStreamBetaKey)
+        }
+        return false
+    }
+
+    /// Put the virtual display on the panel with a screen stream. `completion(false)`
+    /// means the caller must use the mirror.
+    func beginStream(virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID, rate: Double, generation: Int,
+                     completion: @escaping (Bool) -> Void) {
+        guard #available(macOS 14.0, *) else { completion(false); return }
+        debugLog("Stream: setting up \(virtualID) -> \(externalID) without a mirror")
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+            debugLog("Stream: Screen Recording permission is not granted. Allow G9 Helper in System Settings, then apply the preset again. Using the mirror.")
+            completion(false)
+            return
+        }
+        guard arrangeForStream(virtualID: virtualID, externalID: externalID, rate: rate) else {
+            debugLog("Stream: could not arrange the displays, using the mirror")
+            completion(false)
+            return
+        }
+        // The screen list needs a moment to show the panel as a separate screen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, generation == self.setupGeneration else { return }
+            let presenter = StreamPresenter.shared
+            presenter.onStopped = { [weak self] reason in self?.handleStreamStopped(reason) }
+            presenter.start(source: virtualID, panel: externalID, fps: Int(rate.rounded())) { [weak self] ok, detail in
+                debugLog("Stream: start \(ok ? "ok" : "failed") (\(detail))")
+                self?.streamActive = ok
+                completion(ok)
+            }
+        }
+    }
+
+    /// Break the mirror, put the panel in its full pixel grid at 1x, make the
+    /// virtual display the main display, and put the panel where only a corner
+    /// touches the desktop, so the pointer and new windows stay off it.
+    /// The changes are for this app only: macOS undoes them when the app exits.
+    func arrangeForStream(virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID, rate: Double) -> Bool {
+        var nativeWidth = 0, nativeHeight = 0
+        guard VDMNativePixelSize(externalID, &nativeWidth, &nativeHeight) else { return false }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        CGConfigureDisplayMirrorOfDisplay(config, externalID, kCGNullDirectDisplay)
+        guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
+        streamSavedPanelMode = CGDisplayCopyDisplayMode(externalID)
+
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let modes = CGDisplayCopyAllDisplayModes(externalID, options) as? [CGDisplayMode] else { return false }
+        let candidates = modes.filter {
+            $0.pixelWidth == nativeWidth && $0.pixelHeight == nativeHeight &&
+            $0.width == nativeWidth && $0.height == nativeHeight &&
+            $0.isUsableForDesktopGUI() && !VDMDisplayModeIsVRR(externalID, $0)
+        }
+        guard let mode = candidates.min(by: { abs($0.refreshRate - rate) < abs($1.refreshRate - rate) }) else {
+            debugLog("Stream: the panel has no fixed \(nativeWidth)x\(nativeHeight) mode")
+            return false
+        }
+
+        let virtualBounds = CGDisplayBounds(virtualID)
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        CGConfigureDisplayWithDisplayMode(config, externalID, mode, nil)
+        CGConfigureDisplayOrigin(config, virtualID, 0, 0)
+        CGConfigureDisplayOrigin(config, externalID, Int32(virtualBounds.width), Int32(virtualBounds.height))
+        guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
+
+        let ok = CGDisplayMirrorsDisplay(externalID) == kCGNullDirectDisplay && CGMainDisplayID() == virtualID
+        let panelBounds = CGDisplayBounds(externalID)
+        debugLog("Stream: panel mode \(mode.pixelWidth)x\(mode.pixelHeight) @\(mode.refreshRate), panel origin (\(Int(panelBounds.origin.x)), \(Int(panelBounds.origin.y))), arranged: \(ok)")
+        return ok
+    }
+
+    /// Stop the stream. `restorePanel` puts the panel back in the mode it had
+    /// before the stream; a mirror that follows sets its own mode and does not need it.
+    func stopStream(restorePanel: Bool) {
+        guard streamActive || streamSavedPanelMode != nil else { return }
+        if #available(macOS 14.0, *) {
+            StreamPresenter.shared.onStopped = nil
+            StreamPresenter.shared.stop()
+        }
+        let panel = targetExternalDisplayID
+        if restorePanel, let mode = streamSavedPanelMode, panel != 0,
+           CGDisplayMirrorsDisplay(panel) == kCGNullDirectDisplay {
+            var config: CGDisplayConfigRef?
+            if CGBeginDisplayConfiguration(&config) == .success {
+                CGConfigureDisplayWithDisplayMode(config, panel, mode, nil)
+                CGCompleteDisplayConfiguration(config, .forAppOnly)
+            }
+        }
+        streamSavedPanelMode = nil
+        if streamActive { debugLog("Stream: stopped") }
+        streamActive = false
+    }
+
+    /// The stream ended by itself. Without it the panel shows an empty desktop
+    /// and every window is on a display nobody can see, so put the mirror back.
+    func handleStreamStopped(_ reason: String) {
+        debugLog("Stream: ended (\(reason)), putting the mirror back")
+        streamActive = false
+        streamSavedPanelMode = nil
+        guard isActive, currentVirtualID != 0, displayIsOnline(currentVirtualID),
+              let physical = findExternalDisplay() else { return }
+        let rate = getDisplayRefreshRate(physical)
+        let ok = VirtualDisplayManager.shared().mirrorDisplay(currentVirtualID, toDisplay: physical, atRate: rate)
+        debugLog("Stream: mirror fallback result: \(ok)")
+        if ok {
+            targetExternalDisplayID = physical
+            scheduleAdaptiveSyncRepin(target: physical, rate: rate)
+        }
+        rebuildMenu()
+    }
+
+    @objc func toggleStreamBeta(_ sender: NSMenuItem) {
+        let newValue = !UserDefaults.standard.bool(forKey: kStreamBetaKey)
+        UserDefaults.standard.set(newValue, forKey: kStreamBetaKey)
+        debugLog("Stream in place of mirror (experimental): \(newValue)")
+        if newValue, !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+        }
+        // Same reason as a refresh rate change: a live virtual display cannot be
+        // re-attached in a different way, so relaunch and let the restore re-apply.
+        if isActive && currentVirtualID != 0 {
+            isRestarting = true
+            StatusWindowController.shared.show(message: newValue ? "Changing to the stream..." : "Changing to the mirror...")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                relaunchApp()
+            }
+            return
+        }
+        rebuildMenu()
+    }
+
     func verifyBackingScale(externalID: CGDirectDisplayID, config: PresetConfig) {
         var actualScale: CGFloat = 0
         var matchedScreen: NSScreen?
@@ -2686,7 +2869,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for screen in NSScreen.screens {
             let deviceDesc = screen.deviceDescription
             if let screenNumber = deviceDesc[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
-                if screenNumber == externalID || screenNumber == currentVirtualID {
+                if (screenNumber == externalID && !streamActive) || screenNumber == currentVirtualID {
                     matchedScreen = screen
                     actualScale = screen.backingScaleFactor
                     break
@@ -2713,7 +2896,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Not HiDPI and the panel is not mirroring our display: the mirror did
         // not hold. Look again once things have settled before undoing it.
-        if !isActuallyHiDPI, isActive, currentVirtualID != 0,
+        if !streamActive, !isActuallyHiDPI, isActive, currentVirtualID != 0,
            CGDisplayMirrorsDisplay(externalID) != currentVirtualID {
             let virtualID = currentVirtualID
             let generation = setupGeneration
@@ -2880,6 +3063,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Reset mirroring and destroy any in-process displays
         let manager = VirtualDisplayManager.shared()
+        stopStream(restorePanel: true)
         manager.resetAllMirroring()
         manager.destroyAllVirtualDisplays()
 
