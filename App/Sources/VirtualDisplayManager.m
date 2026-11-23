@@ -723,6 +723,88 @@ static void VDMRestorePinnedMode(CGDirectDisplayID displayID, CGDisplayModeRef m
     return ok;
 }
 
+/// Best fixed desktop mode of the panel with exactly this point and pixel size.
+/// Prefers the requested rate, otherwise the fastest. Caller releases.
+static CGDisplayModeRef VDMCopyPanelMode(CGDirectDisplayID displayID,
+                                         size_t pointWidth, size_t pointHeight,
+                                         size_t pixelWidth, size_t pixelHeight,
+                                         double refreshRate) {
+    CFArrayRef modes = VDMCopyDesktopModes(displayID);
+    if (!modes) return NULL;
+
+    CGDisplayModeRef atRate = NULL, fastest = NULL;
+    double fastestRate = -1;
+    CFIndex count = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < count; i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!CGDisplayModeIsUsableForDesktopGUI(mode)) continue;
+        if (CGDisplayModeGetWidth(mode) != pointWidth || CGDisplayModeGetHeight(mode) != pointHeight) continue;
+        if (CGDisplayModeGetPixelWidth(mode) != pixelWidth || CGDisplayModeGetPixelHeight(mode) != pixelHeight) continue;
+        // Same rule as the mirror pin: a variable-rate mode breaks the hardware
+        // cursor path and does not hold a steady rate.
+        if (VDMDisplayModeIsVRR(displayID, mode)) continue;
+
+        double rate = CGDisplayModeGetRefreshRate(mode);
+        if (refreshRate > 0 && fabs(rate - refreshRate) <= 0.5 && !atRate) atRate = mode;
+        if (rate > fastestRate) { fastestRate = rate; fastest = mode; }
+    }
+
+    CGDisplayModeRef best = atRate ? atRate : fastest;
+    if (best) CGDisplayModeRetain(best);
+    CFRelease(modes);
+    return best;
+}
+
+- (BOOL)panel:(CGDirectDisplayID)displayID
+    hasModeWithPointWidth:(size_t)pointWidth pointHeight:(size_t)pointHeight
+               pixelWidth:(size_t)pixelWidth pixelHeight:(size_t)pixelHeight {
+    CGDisplayModeRef mode = VDMCopyPanelMode(displayID, pointWidth, pointHeight, pixelWidth, pixelHeight, 0);
+    if (!mode) return NO;
+    CGDisplayModeRelease(mode);
+    return YES;
+}
+
+- (BOOL)setPanelMode:(CGDirectDisplayID)displayID
+          pointWidth:(size_t)pointWidth pointHeight:(size_t)pointHeight
+          pixelWidth:(size_t)pixelWidth pixelHeight:(size_t)pixelHeight
+              atRate:(double)refreshRate {
+    CGDisplayModeRef mode = VDMCopyPanelMode(displayID, pointWidth, pointHeight, pixelWidth, pixelHeight, refreshRate);
+    if (!mode) {
+        NSLog(@"VDM: Panel %u has no fixed %zux%zu mode on %zux%zu pixels", displayID,
+              pointWidth, pointHeight, pixelWidth, pixelHeight);
+        return NO;
+    }
+    int32_t wanted = CGDisplayModeGetIODisplayModeID(mode);
+    NSLog(@"VDM: Panel mode: setting display %u to mode %d (%zux%zu on %zux%zu pixels @ %.1f Hz)",
+          displayID, wanted, pointWidth, pointHeight, pixelWidth, pixelHeight,
+          CGDisplayModeGetRefreshRate(mode));
+
+    CGDisplayConfigRef config;
+    CGError e = CGBeginDisplayConfiguration(&config);
+    if (e == kCGErrorSuccess) {
+        e = CGConfigureDisplayWithDisplayMode(config, displayID, mode, NULL);
+        if (e == kCGErrorSuccess) {
+            // Permanent, unlike the mirror setup: nothing of ours stays running
+            // to hold this mode, so macOS has to remember it for the panel the
+            // way it does for a choice made in System Settings.
+            e = CGCompleteDisplayConfiguration(config, kCGConfigurePermanently);
+        } else {
+            CGCancelDisplayConfiguration(config);
+        }
+    }
+    CGDisplayModeRelease(mode);
+    if (e != kCGErrorSuccess) {
+        NSLog(@"VDM: WARN - Panel mode switch failed: %d", e);
+        return NO;
+    }
+
+    CGDisplayModeRef readback = CGDisplayCopyDisplayMode(displayID);
+    BOOL ok = readback && CGDisplayModeGetIODisplayModeID(readback) == wanted;
+    if (readback) CGDisplayModeRelease(readback);
+    if (!ok) NSLog(@"VDM: WARN - Panel mode switch reported success but the panel is in another mode");
+    return ok;
+}
+
 - (BOOL)stopMirroringForDisplay:(CGDirectDisplayID)displayID {
     NSLog(@"VDM: Stop mirror for %u", displayID);
 

@@ -715,6 +715,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // target offline, so they must be remembered rather than re-queried.
     private var boundPanelHasAdaptiveSync = false
     private var boundPanelPinRate: Double = 0
+    // Panel native size, captured for the same reason. Feeds the Monitor menu.
+    private var boundPanelNativeWidth = 0
+    private var boundPanelNativeHeight = 0
+    private let monitorMenu = MonitorMenuController()
 
     // State persistence keys
     private let kLastPresetKey = "lastActivePreset"
@@ -722,6 +726,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let kAutoRestoreKey = "autoRestoreOnCrash"
     private let kAutoApplyOnConnectKey = "autoApplyOnConnect"
     private let kRefreshRateKey = "customRefreshRate"  // 0.0 = auto-detect
+    /// Set when a preset was applied as one of the panel's own modes.
+    var panelOwnModeNote: (display: CGDirectDisplayID, pointWidth: Int, pointHeight: Int, pixelWidth: Int, title: String)?
     private let kKeepHDREnabledKey = "keepHDREnabledBeta"  // Beta: keep HDR on the mirror target
     private let kKeepPrimaryDisplayKey = "keepExternalAsMainDisplay"  // Keep the external monitor as the main display (menu bar)
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
@@ -1724,7 +1730,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(disableItem)
             menu.addItem(NSMenuItem.separator())
         } else {
-            let statusItem = NSMenuItem(title: "No HiDPI active", action: nil, keyEquivalent: "")
+            let statusItem = NSMenuItem(title: panelOwnModeStatus() ?? "No HiDPI active", action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
             menu.addItem(statusItem)
             menu.addItem(NSMenuItem.separator())
@@ -1740,7 +1746,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         addPresetItem(to: g9Menu, preset: "g9-57-5120x1440", title: "5120×1440 (1.5x) ★ Recommended")
         addPresetItem(to: g9Menu, preset: "g9-57-4800x1350", title: "4800×1350 (1.6x)")
         addPresetItem(to: g9Menu, preset: "g9-57-4389x1234", title: "4389×1234 (1.75x)")
-        addPresetItem(to: g9Menu, preset: "g9-57-3840x1080", title: "3840×1080 (2.0x) - Larger Text")
+        addPresetItem(to: g9Menu, preset: "g9-57-3840x1080", title: "3840×1080 (2.0x) - Larger Text, no pink flashes")
+        g9Menu.addItem(NSMenuItem.separator())
+        addPresetItem(to: g9Menu, preset: "g9-57-native-5120x1440", title: "5120×1440 at 1x - not HiDPI, no pink flashes")
+        g9Menu.addItem(NSMenuItem.separator())
+        let flashNote = NSMenuItem(title: "The 1.25x to 1.75x presets can flash pink at 120 Hz", action: nil, keyEquivalent: "")
+        flashNote.isEnabled = false
+        g9Menu.addItem(flashNote)
+        let flashHelp = NSMenuItem(title: "About Pink Flashes…", action: #selector(openPinkFlashesHelp), keyEquivalent: "")
+        flashHelp.target = self
+        g9Menu.addItem(flashHelp)
         addCustomScaleItem(to: g9Menu, nativeWidth: 7680, nativeHeight: 2160, ppi: 140)
 
         let g9Item = NSMenuItem(title: "Samsung G9 57\"", action: nil, keyEquivalent: "")
@@ -1810,6 +1825,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        // Monitor submenu: DDC controls. Diagnostics submenu: link readout and
+        // pink-box risk estimate.
+        // Filled in when it opens, see MonitorTools.swift.
+        monitorMenu.contextProvider = { [weak self] in self?.monitorContext() ?? MonitorContext() }
+        let monitorItem = NSMenuItem(title: "Monitor", action: nil, keyEquivalent: "")
+        monitorItem.submenu = monitorMenu.makeMenu()
+        menu.addItem(monitorItem)
+
+        let diagnosticsItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
+        diagnosticsItem.submenu = monitorMenu.makeDiagnosticsMenu()
+        menu.addItem(diagnosticsItem)
+
         // Settings submenu
         let settingsMenu = NSMenu()
 
@@ -1858,7 +1885,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let currentRate = UserDefaults.standard.double(forKey: kRefreshRateKey)
         let rates: [(String, Double)] = [
             ("Auto (detect from monitor)", 0.0),
-            ("60 Hz", 60.0),
+            ("60 Hz (fewer pink flashes)", 60.0),
             ("120 Hz", 120.0),
             ("144 Hz", 144.0),
             ("165 Hz", 165.0),
@@ -1894,6 +1921,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem?.menu = menu
+    }
+
+    /// Panel and mirror state for the Monitor submenu, read when it opens.
+    func monitorContext() -> MonitorContext {
+        var context = MonitorContext()
+        let mirrored = isActive && targetExternalDisplayID != 0
+        guard let panel = mirrored ? targetExternalDisplayID : findExternalDisplay() else { return context }
+        context.displayID = panel
+        context.vendor = CGDisplayVendorNumber(panel)
+        context.model = CGDisplayModelNumber(panel)
+        context.hiDPIActive = mirrored && currentVirtualID != 0
+
+        var width = 0, height = 0
+        if mirrored && boundPanelNativeWidth > 0 {
+            width = boundPanelNativeWidth
+            height = boundPanelNativeHeight
+        } else if !VDMNativePixelSize(panel, &width, &height) {
+            width = 0
+            height = 0
+        }
+        context.nativeWidth = width
+        context.nativeHeight = height
+
+        if context.hiDPIActive, let mode = CGDisplayCopyDisplayMode(currentVirtualID) {
+            context.virtualWidth = mode.pixelWidth
+            context.virtualHeight = mode.pixelHeight
+            context.refreshRate = boundPanelPinRate > 0 ? boundPanelPinRate : mode.refreshRate
+        } else if let mode = CGDisplayCopyDisplayMode(panel) {
+            // No mirror: report the signal the panel is in now, not its native size.
+            context.refreshRate = mode.refreshRate
+            context.nativeWidth = mode.pixelWidth
+            context.nativeHeight = mode.pixelHeight
+        }
+        return context
     }
 
     @objc func toggleStartAtLogin(_ sender: NSMenuItem) {
@@ -2072,6 +2133,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         rebuildMenu()
+    }
+
+    @objc func openPinkFlashesHelp() {
+        if let url = URL(string: "https://github.com/knightynite/HiDPIVirtualDisplay/blob/main/docs/pink-flashes.md") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc func checkForUpdates() {
@@ -2350,12 +2417,115 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         debugLog("Panel \(displayID): native \(nativeWidth)x\(nativeHeight), fixed rates at native \(atNative) Hz, all rates \(anyRates) Hz, adaptive sync \(vrrCount > 0 ? "ON (\(vrrCount) VRR modes)" : "off")")
     }
 
+    /// True when the panel has a fixed mode of its own with the preset's point
+    /// and pixel size, and the preset either asks for it or would otherwise
+    /// mirror a virtual display with exactly the panel's native pixels.
+    func presetUsesPanelOwnMode(_ config: PresetConfig, panel: CGDirectDisplayID) -> Bool {
+        var nativeWidth = 0, nativeHeight = 0
+        let equalsNativeGrid = VDMNativePixelSize(panel, &nativeWidth, &nativeHeight)
+            && Int(config.width) == nativeWidth && Int(config.height) == nativeHeight
+        guard config.panelOwnMode || equalsNativeGrid else { return false }
+        let offered = VirtualDisplayManager.shared().panel(
+            panel,
+            hasModeWithPointWidth: Int(config.logicalWidth), pointHeight: Int(config.logicalHeight),
+            pixelWidth: Int(config.width), pixelHeight: Int(config.height))
+        if !offered {
+            debugLog("Panel \(panel) offers no \(config.logicalWidth)x\(config.logicalHeight) mode on \(config.width)x\(config.height) pixels")
+        }
+        // An explicit panel mode the panel lacks falls through to the caller,
+        // which reports the failure. A 2.0x preset falls back to the mirror.
+        return offered || config.panelOwnMode
+    }
+
+    /// Put the panel in its own mode and stop there. Nothing of ours stays
+    /// attached afterwards, so there is no preset to restore and nothing to
+    /// monitor: macOS remembers the mode for this panel like any other.
+    func applyPanelOwnMode(config: PresetConfig, externalID: CGDirectDisplayID) {
+        let rate = getDisplayRefreshRate(externalID)
+        let label = "\(config.logicalWidth)×\(config.logicalHeight)\(config.hiDPI ? " HiDPI" : "")"
+        debugLog("Preset needs no virtual display, switching panel \(externalID) to its own \(label) mode at \(rate) Hz")
+        let ok = VirtualDisplayManager.shared().setPanelMode(
+            externalID,
+            pointWidth: Int(config.logicalWidth), pointHeight: Int(config.logicalHeight),
+            pixelWidth: Int(config.width), pixelHeight: Int(config.height),
+            atRate: rate)
+
+        isSettingUp = false
+        isActive = false
+        currentVirtualID = 0
+        currentPresetName = ""
+        targetExternalDisplayID = 0
+        UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
+        wasDisconnected = false
+        UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+        // Nothing to restore after a crash or a reconnect.
+        clearSavedPreset()
+
+        if ok {
+            panelOwnModeNote = (externalID, Int(config.logicalWidth), Int(config.logicalHeight), Int(config.width), "Panel mode: \(label) (no virtual display)")
+            debugLog(">>> Panel is in its own \(label) mode, no virtual display in use")
+            StatusWindowController.shared.updateStatus("Panel set to \(label), no virtual display needed")
+        } else {
+            panelOwnModeNote = nil
+            debugLog("ERROR: could not switch the panel to its own \(label) mode")
+            StatusWindowController.shared.updateStatus("The monitor does not offer \(label)")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            StatusWindowController.shared.hide()
+        }
+        rebuildMenu()
+    }
+
+    /// Menu line for a panel we switched to its own mode, as long as the panel
+    /// is still in it. Cheap: one mode read, no display enumeration.
+    func panelOwnModeStatus() -> String? {
+        guard let note = panelOwnModeNote, CGDisplayIsOnline(note.display) != 0,
+              let mode = CGDisplayCopyDisplayMode(note.display),
+              mode.width == note.pointWidth, mode.height == note.pointHeight,
+              mode.pixelWidth == note.pixelWidth else { return nil }
+        return note.title
+    }
+
+    /// The mirror was reported as set up but is not attached once the display
+    /// configuration has settled. Seen with a virtual display whose pixels
+    /// equal the panel's: the panel is left at its native grid at 1x, which on
+    /// a dual 4K panel is unreadably small. Tear down, put the panel back in
+    /// its default HiDPI mode and say so. No retry: this does not fix itself.
+    func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int) {
+        guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
+              CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
+        debugLog("ERROR: mirror \(virtualID) -> \(externalID) is not attached after setup, undoing")
+        let manager = VirtualDisplayManager.shared()
+        manager.destroyVirtualDisplay(virtualID)
+        currentVirtualID = 0
+        isActive = false
+        currentPresetName = ""
+        targetExternalDisplayID = 0
+        clearSavedPreset()
+        wasDisconnected = false
+        UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+
+        var nativeWidth = 0, nativeHeight = 0
+        if VDMNativePixelSize(externalID, &nativeWidth, &nativeHeight) {
+            let restored = manager.setPanelMode(
+                externalID, pointWidth: nativeWidth / 2, pointHeight: nativeHeight / 2,
+                pixelWidth: nativeWidth, pixelHeight: nativeHeight,
+                atRate: getDisplayRefreshRate(externalID))
+            debugLog("Panel restored to its default HiDPI mode: \(restored)")
+        }
+        StatusWindowController.shared.show(message: "\(config.logicalWidth)×\(config.logicalHeight) did not hold on this Mac. Display restored.")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            StatusWindowController.shared.hide()
+        }
+        rebuildMenu()
+    }
+
     func createVirtualDisplayAsync(config: PresetConfig, generation: Int) {
         guard generation == setupGeneration else {
             debugLog("Stale setup (create step) superseded, aborting")
             return
         }
-        debugLog("Creating virtual display: \(config.width)x\(config.height)")
+        debugLog("Applying preset \(config.name): \(config.logicalWidth)x\(config.logicalHeight) on \(config.width)x\(config.height) pixels")
 
         StatusWindowController.shared.updateStatus("Detecting external display...")
 
@@ -2371,6 +2541,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         debugLog("Using external display: \(externalID)")
         logPanelModeSummary(externalID)
+
+        // A preset the panel can show by itself needs no virtual display. That
+        // covers the explicit panel modes and every "2.0x" preset on the monitor
+        // it was written for, where the virtual display would have exactly the
+        // panel's own pixels. Mirroring such a display does not hold on some
+        // Macs: setup reports success and the mirror is gone a second later.
+        if presetUsesPanelOwnMode(config, panel: externalID) {
+            applyPanelOwnMode(config: config, externalID: externalID)
+            return
+        }
 
         StatusWindowController.shared.updateStatus("Creating virtual display...")
 
@@ -2429,6 +2609,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // so the panel scans out at the requested rate instead of being left in
         // VRR mode (which can downgrade effective rate and break the cursor).
         let pinRate = getDisplayRefreshRate(externalID)
+        var panelWidth = 0, panelHeight = 0
+        if VDMNativePixelSize(externalID, &panelWidth, &panelHeight) {
+            boundPanelNativeWidth = panelWidth
+            boundPanelNativeHeight = panelHeight
+        }
         let success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: pinRate)
         debugLog("Mirror result: \(success)")
 
@@ -2444,6 +2629,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate)
             StatusWindowController.shared.updateStatus("HiDPI enabled: \(config.logicalWidth)x\(config.logicalHeight)")
             debugLog(">>> HiDPI setup complete, monitoring for disconnect")
+            // Link, DDC and risk readout for bug reports. Delayed: the monitor
+            // answers DDC with stale replies for a few seconds after a mirror change.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+                self?.monitorMenu.logSnapshot { debugLog($0) }
+            }
 
             // Verify actual backing scale after display configuration settles
             if config.hiDPI {
@@ -2519,6 +2709,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let frame = screen.frame
             let visibleFrame = screen.visibleFrame
             debugLog("  Screen frame: \(frame.width)x\(frame.height), visible: \(visibleFrame.width)x\(visibleFrame.height)")
+        }
+
+        // Not HiDPI and the panel is not mirroring our display: the mirror did
+        // not hold. Look again once things have settled before undoing it.
+        if !isActuallyHiDPI, isActive, currentVirtualID != 0,
+           CGDisplayMirrorsDisplay(externalID) != currentVirtualID {
+            let virtualID = currentVirtualID
+            let generation = setupGeneration
+            debugLog("WARNING: panel \(externalID) is not mirroring virtual display \(virtualID), rechecking in 2 s")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation)
+            }
         }
 
         if isActuallyHiDPI {
@@ -2743,6 +2945,8 @@ struct PresetConfig {
     let logicalHeight: UInt32
     let ppi: UInt32
     let hiDPI: Bool
+    /// The panel offers this mode itself: switch the panel, create nothing.
+    var panelOwnMode: Bool = false
 }
 
 let presetConfigs: [String: PresetConfig] = [
@@ -2757,6 +2961,10 @@ let presetConfigs: [String: PresetConfig] = [
     "g9-57-4800x1350": PresetConfig(name: "G9-57-4800", width: 9600, height: 2700, logicalWidth: 4800, logicalHeight: 1350, ppi: 140, hiDPI: true),   // 1.6x
     "g9-57-4389x1234": PresetConfig(name: "G9-57-4389", width: 8778, height: 2468, logicalWidth: 4389, logicalHeight: 1234, ppi: 140, hiDPI: true),   // 1.75x
     "g9-57-3840x1080": PresetConfig(name: "G9-57-3840", width: 7680, height: 2160, logicalWidth: 3840, logicalHeight: 1080, ppi: 140, hiDPI: true),   // 2.0x (native HiDPI)
+
+    // The panel's own 5120x1440 mode at 1x: the monitor upscales it. No virtual display and no mirror,
+    // so none of the mirror's cost or artifacts. Text is not HiDPI.
+    "g9-57-native-5120x1440": PresetConfig(name: "G9-57-Native-5120", width: 5120, height: 1440, logicalWidth: 5120, logicalHeight: 1440, ppi: 140, hiDPI: false, panelOwnMode: true),
 
     // Samsung G9 49" (5120x1440 native) - Fractional scaling options
     "g9-49-4096x1152": PresetConfig(name: "G9-49-4096", width: 8192, height: 2304, logicalWidth: 4096, logicalHeight: 1152, ppi: 109, hiDPI: true),   // 1.25x

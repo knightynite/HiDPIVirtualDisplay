@@ -87,6 +87,22 @@ BOOL VDMDisplayModeIsVRR(CGDirectDisplayID displayID, CGDisplayModeRef _Nullable
 /// Returns YES if the panel is (already or now) in the intended fixed mode.
 - (BOOL)reassertFixedModeOnDisplay:(CGDirectDisplayID)displayID atRate:(double)refreshRate;
 
+/// Whether the panel itself offers a fixed (non Adaptive Sync) desktop mode with
+/// this point size and pixel size. Used to decide if a preset needs a virtual
+/// display at all: a preset whose pixels equal the panel's own grid does not.
+- (BOOL)panel:(CGDirectDisplayID)displayID
+    hasModeWithPointWidth:(size_t)pointWidth pointHeight:(size_t)pointHeight
+               pixelWidth:(size_t)pixelWidth pixelHeight:(size_t)pixelHeight;
+
+/// Switch the panel to one of its own modes: no virtual display, no mirror.
+/// Picks the fixed mode with the given point and pixel size at the requested
+/// rate, or the fastest one when that rate is not offered at this size.
+/// @return YES if the panel reads back in the chosen mode.
+- (BOOL)setPanelMode:(CGDirectDisplayID)displayID
+          pointWidth:(size_t)pointWidth pointHeight:(size_t)pointHeight
+          pixelWidth:(size_t)pixelWidth pixelHeight:(size_t)pixelHeight
+              atRate:(double)refreshRate;
+
 /// Stop mirroring for a display
 /// @param displayID The display to stop mirroring
 /// @return YES if successful
