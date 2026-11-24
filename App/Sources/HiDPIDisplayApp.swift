@@ -2533,14 +2533,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
 
         var nativeWidth = 0, nativeHeight = 0
+        var restored = false
         if VDMNativePixelSize(externalID, &nativeWidth, &nativeHeight) {
-            let restored = manager.setPanelMode(
+            restored = manager.setPanelMode(
                 externalID, pointWidth: nativeWidth / 2, pointHeight: nativeHeight / 2,
                 pixelWidth: nativeWidth, pixelHeight: nativeHeight,
                 atRate: getDisplayRefreshRate(externalID))
             debugLog("Panel restored to its default HiDPI mode: \(restored)")
         }
-        StatusWindowController.shared.show(message: "\(config.logicalWidth)×\(config.logicalHeight) did not hold on this Mac. Display restored.")
+        let tail = restored ? "Display restored." : "Choose a resolution in System Settings > Displays."
+        StatusWindowController.shared.show(message: "\(config.logicalWidth)×\(config.logicalHeight) did not hold on this Mac. \(tail)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             StatusWindowController.shared.hide()
         }
@@ -2692,6 +2694,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             reassertPreferencesAfterSetup()
         } else {
             debugLog("Mirror failed, cleaning up...")
+            stopStream(restorePanel: true)   // undo the stream arrangement, if one was made
             manager.destroyVirtualDisplay(virtualID)
             currentVirtualID = 0
             isActive = false
@@ -2756,8 +2759,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let presenter = StreamPresenter.shared
             presenter.onStopped = { [weak self] reason in self?.handleStreamStopped(reason) }
             presenter.start(source: virtualID, panel: externalID, fps: Int(rate.rounded())) { [weak self] ok, detail in
+                guard let self = self, generation == self.setupGeneration else {
+                    // A newer setup took over while the stream started.
+                    StreamPresenter.shared.stop()
+                    return
+                }
                 debugLog("Stream: start \(ok ? "ok" : "failed") (\(detail))")
-                self?.streamActive = ok
+                self.streamActive = ok
                 completion(ok)
             }
         }
@@ -2829,17 +2837,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func handleStreamStopped(_ reason: String) {
         debugLog("Stream: ended (\(reason)), putting the mirror back")
         streamActive = false
-        streamSavedPanelMode = nil
         guard isActive, currentVirtualID != 0, displayIsOnline(currentVirtualID),
-              let physical = findExternalDisplay() else { return }
+              let physical = findExternalDisplay() else {
+            streamSavedPanelMode = nil
+            return
+        }
         let rate = getDisplayRefreshRate(physical)
         let ok = VirtualDisplayManager.shared().mirrorDisplay(currentVirtualID, toDisplay: physical, atRate: rate)
         debugLog("Stream: mirror fallback result: \(ok)")
         if ok {
+            streamSavedPanelMode = nil
             targetExternalDisplayID = physical
             scheduleAdaptiveSyncRepin(target: physical, rate: rate)
+            rebuildMenu()
+            return
         }
-        rebuildMenu()
+        // No stream and no mirror: every window is on a display nobody can see.
+        // Start again from a clean state; the restore applies the preset again.
+        debugLog("Stream: the mirror did not start, restarting to recover")
+        isRestarting = true
+        relaunchApp()
     }
 
     @objc func toggleStreamBeta(_ sender: NSMenuItem) {
@@ -2851,7 +2868,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Same reason as a refresh rate change: a live virtual display cannot be
         // re-attached in a different way, so relaunch and let the restore re-apply.
-        if isActive && currentVirtualID != 0 {
+        // A setup in progress read the old value, so it gets the same treatment.
+        if (isActive && currentVirtualID != 0) || isSettingUp {
             isRestarting = true
             StatusWindowController.shared.show(message: newValue ? "Changing to the stream..." : "Changing to the mirror...")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
@@ -2869,10 +2887,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         for screen in NSScreen.screens {
             let deviceDesc = screen.deviceDescription
             if let screenNumber = deviceDesc[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID {
-                if (screenNumber == externalID && !streamActive) || screenNumber == currentVirtualID {
+                // The panel's own screen wins. It exists next to the virtual
+                // display's screen only when the panel does not mirror it, and
+                // then its scale is the one the user sees.
+                if screenNumber == externalID && !streamActive {
                     matchedScreen = screen
                     actualScale = screen.backingScaleFactor
                     break
+                }
+                if screenNumber == currentVirtualID && matchedScreen == nil {
+                    matchedScreen = screen
+                    actualScale = screen.backingScaleFactor
                 }
             }
         }

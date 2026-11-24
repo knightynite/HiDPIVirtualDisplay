@@ -23,21 +23,35 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
     private var window: NSWindow?
     private var layer: CALayer?
     private let outputQueue = DispatchQueue(label: "com.hidpi.virtualdisplay.stream", qos: .userInteractive)
-    private var frameCount = 0
-    private var lastFrameTime = CFAbsoluteTimeGetCurrent()
+    /// Changes on each start() and stop(). A start that finds a different value
+    /// after an await was cancelled and must not touch the current session.
+    private var session = 0
+    private var pendingCompletion: ((Bool, String) -> Void)?
+    private var pendingDetail = ""
+    private var lastCallbackTime = CFAbsoluteTimeGetCurrent()
+    private var sawIdleFrame = false
     private(set) var isRunning = false
     private(set) var sourceID: CGDirectDisplayID = 0
     private(set) var panelID: CGDirectDisplayID = 0
 
-    /// True when frames arrived in the last few seconds, or when the desktop is
-    /// idle (ScreenCaptureKit sends no frame when nothing changes, so a quiet
-    /// stream is not a dead stream; the delegate reports a real stop).
-    var isHealthy: Bool { isRunning && stream != nil && window != nil }
+    /// True when the stream runs, the window still covers the panel, and the
+    /// stream is not silent. A still desktop is not silence when the system
+    /// sends idle callbacks, so the silence test applies only after one was seen.
+    var isHealthy: Bool {
+        guard isRunning, stream != nil, let window = window else { return false }
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == panelID
+        }), screen.frame == window.frame else { return false }
+        if sawIdleFrame && CFAbsoluteTimeGetCurrent() - lastCallbackTime > 10 { return false }
+        return true
+    }
 
     /// Start showing `source` on `panel`. `completion` runs on the main queue.
     func start(source: CGDirectDisplayID, panel: CGDirectDisplayID, fps: Int,
                completion: @escaping (Bool, String) -> Void) {
         stop()
+        session += 1
+        let mySession = session
         sourceID = source
         panelID = panel
 
@@ -73,6 +87,7 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                 guard let display = content.displays.first(where: { $0.displayID == source }) else {
                     await MainActor.run {
+                        guard mySession == self.session else { return }
                         self.teardown()
                         completion(false, "the virtual display cannot be captured")
                     }
@@ -90,15 +105,29 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
                 let newStream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []),
                                          configuration: config, delegate: self)
                 try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.outputQueue)
+                // Publish the stream before the await so that stop() can reach it.
+                let current = await MainActor.run { () -> Bool in
+                    guard mySession == self.session else { return false }
+                    self.stream = newStream
+                    self.sawIdleFrame = false
+                    self.pendingDetail = "\(pixelWidth)x\(pixelHeight)"
+                    self.pendingCompletion = completion
+                    return true
+                }
+                guard current else { return }
                 try await newStream.startCapture()
                 await MainActor.run {
-                    self.stream = newStream
+                    guard mySession == self.session else {
+                        newStream.stopCapture { _ in }
+                        return
+                    }
                     self.isRunning = true
-                    self.lastFrameTime = CFAbsoluteTimeGetCurrent()
-                    completion(true, "\(pixelWidth)x\(pixelHeight)")
+                    self.lastCallbackTime = CFAbsoluteTimeGetCurrent()
+                    self.armFirstPictureTimeout(session: mySession)
                 }
             } catch {
                 await MainActor.run {
+                    guard mySession == self.session else { return }
                     self.teardown()
                     completion(false, error.localizedDescription)
                 }
@@ -106,8 +135,20 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// Success is reported on the first picture. A stream that starts and
+    /// shows nothing must not hide the desktop.
+    private func armFirstPictureTimeout(session armed: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            guard let self = self, armed == self.session,
+                  let pending = self.pendingCompletion else { return }
+            self.stop()
+            pending(false, "no picture arrived")
+        }
+    }
+
     /// Stop the stream and remove the window. Does not call `onStopped`.
     func stop() {
+        session += 1
         let old = stream
         teardown()
         if let old = old {
@@ -117,6 +158,7 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func teardown() {
         isRunning = false
+        pendingCompletion = nil
         stream = nil
         layer = nil
         window?.orderOut(nil)
@@ -132,17 +174,28 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
                 as? [[SCStreamFrameInfo: Any]],
               let info = attachments.first,
               let raw = info[.status] as? Int,
-              SCFrameStatus(rawValue: raw) == .complete,
+              let status = SCFrameStatus(rawValue: raw) else { return }
+        guard status == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else { return }
+              let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.stream === stream else { return }
+                self.lastCallbackTime = CFAbsoluteTimeGetCurrent()
+                if status == .idle { self.sawIdleFrame = true }
+            }
+            return
+        }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, let layer = self.layer else { return }
+            guard let self = self, self.stream === stream, let layer = self.layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer.contents = surface
             CATransaction.commit()
-            self.frameCount += 1
-            self.lastFrameTime = CFAbsoluteTimeGetCurrent()
+            self.lastCallbackTime = CFAbsoluteTimeGetCurrent()
+            if let pending = self.pendingCompletion {
+                self.pendingCompletion = nil
+                pending(true, self.pendingDetail)
+            }
         }
     }
 
@@ -151,8 +204,14 @@ final class StreamPresenter: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.stream === stream else { return }
+            let pending = self.pendingCompletion
+            self.session += 1
             self.teardown()
-            self.onStopped?(error.localizedDescription)
+            if let pending = pending {
+                pending(false, error.localizedDescription)   // stopped before the first picture
+            } else {
+                self.onStopped?(error.localizedDescription)
+            }
         }
     }
 }
