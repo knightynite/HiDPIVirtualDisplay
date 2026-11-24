@@ -85,6 +85,7 @@ Choose the row that fits how you work. All of these are in the G9 Helper menu.
 | No flashes, 5120x1440 of space | **5120x1440 at 1x** | Text is not HiDPI. The monitor scales the picture, so it looks softer |
 | 5120x1440 HiDPI, far fewer flashes | A fractional preset with **Settings > Refresh Rate > 60 Hz** | 60 Hz. A base M5 still showed a few thin lines |
 | 5120x1440 HiDPI at 120 Hz | A fractional preset at 120 Hz | Flashes when Spotlight opens, more often with a busy GPU |
+| 5120x1440 HiDPI without the mirror | A fractional preset with **Settings > Stream in Place of Mirror (Experimental)** | Much more GPU time, fewer than 120 updates each second, Screen Recording permission. See below |
 
 The two "no flashes" choices do not use a virtual display. G9 Helper sets the monitor to one of its own modes and then does nothing more. macOS remembers the mode.
 
@@ -99,10 +100,10 @@ I did not test these settings: Reduce Transparency, Reduce Motion, HDR off, a di
 
 ## Other known issues
 
-- **The 2.0x preset did not hold on the base M5 and the base M6 I tested (1.2.7 and earlier).** The app reported success. A second later the desktop was at 7680x2160 with very small text. The next version sets the monitor to its own 3840x1080 HiDPI mode for this preset, which needs no mirror. I tested that change on both Macs, and the mode held. This also applies to the 2.0x presets of the other supported monitors. The separate command-line tool still mirrors this preset.
+- **The 2.0x preset did not hold on the base M5 and the base M6 I tested (1.2.7 and earlier).** The app reported success. A second later the desktop was at 7680x2160 with very small text. Version 1.3.0 sets the monitor to its own 3840x1080 HiDPI mode for this preset, which needs no mirror. I tested that change on both Macs, and the mode held. This also applies to the 2.0x presets of the other supported monitors. The separate command-line tool still mirrors this preset.
 - **The 2.0x preset as a mirror was not free of flashes.** On the M4 Max, where the mirror did hold, I counted 8 flashes with GPU load. The monitor's own mode replaces it for that reason too.
 - **A busy GPU slows the mirror on the M4 Max.** With the GPU at 100% the 5120x1440 preset delivered about 20 new frames each second in place of 120. The base M5 and base M6 delivered 60 to 105 in the same test. The monitor's own modes stayed above 99.
-- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this for the next version (issue #20).
+- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this in 1.3.0 (issue #20).
 - **Variable refresh is not available with a preset.** The app drives the panel at a fixed rate while a virtual display is active.
 
 ## Why the app cannot fix the flashes at 120 Hz
@@ -111,9 +112,30 @@ A Mac cannot drive this panel at 5120x1440 HiDPI by itself. The only way I know 
 
 I looked for another route. The virtual display interface that the app uses has no option for a fractional scale. Display override files and EDID changes do not lift the limit on recent Macs.
 
-I am testing one more approach, which shows the virtual display on the monitor without the macOS mirror. I ran it six times on the base M5 and the base M6, with mirror runs between them. The mirror showed flashes in each of its six counted runs. The new approach showed none in its six runs. It updated the screen 56 to 69 times each second, and the mirror 73 to 85 times.
+## Stream in place of the mirror (experimental, 1.3.0)
 
-This is an early result. The approach used about 90% of the GPU while the page moved. I did not measure input delay. It is not in the app.
+Version 1.3.0 has a setting that shows the virtual display on the monitor without the macOS mirror: **Settings > Stream in Place of Mirror (Experimental)**. It is off by default and needs macOS 14 or later. The app captures the virtual display and shows the picture in a window that covers the monitor.
+
+What I measured on a base M6 Mac mini, with the same camera position for both:
+
+| | Mirror | Stream |
+|---|---|---|
+| Largest flash in the camera frame, Spotlight with GPU load | 6573 px | 422 px |
+| Flashes in the Spotlight area | 17 | 0 |
+| Delay from app to panel, still desktop | Baseline | 1 to 9 ms more |
+
+The small marks that remain with the stream are at the edge of a moving test window. They are in the mirror run too.
+
+The costs are real:
+
+- **GPU time.** In an earlier test on the same Mac, a stream used 87 to 90% of the GPU while a page moved. The mirror used 15%.
+- **Updates.** About 80 to 108 each second in place of 120.
+- **Heavy GPU load on an M4 Max.** The delay went to more than 200 ms with the GPU at 100%. Do not use it for games.
+- **Permission.** macOS asks for Screen Recording and shows its recording indicator.
+
+If the permission is missing, or the stream cannot start, or it stops, the app uses the mirror.
+
+I did not test HDR or protected video with the stream. I tested it on one Mac.
 
 I plan to send these measurements to Apple.
 

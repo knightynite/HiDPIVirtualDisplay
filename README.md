@@ -34,7 +34,7 @@ brew trust knightynite/g9-helper
 
 ### Manual
 
-Grab [`G9.Helper-v1.2.7.dmg`](https://github.com/knightynite/HiDPIVirtualDisplay/releases/download/v1.2.7/G9.Helper-v1.2.7.dmg) from [Releases](https://github.com/knightynite/HiDPIVirtualDisplay/releases), open it, drag to Applications.
+Grab [`G9.Helper-v1.3.0.dmg`](https://github.com/knightynite/HiDPIVirtualDisplay/releases/download/v1.3.0/G9.Helper-v1.3.0.dmg) from [Releases](https://github.com/knightynite/HiDPIVirtualDisplay/releases), open it, drag to Applications.
 
 The app is signed and notarized by Apple, so it opens without a security prompt.
 
@@ -139,7 +139,8 @@ cd /path/to/HiDPIVirtualDisplay/App
 - Adaptive Sync (VRR) can stay enabled in the monitor's OSD, but the panel is always driven at a fixed rate while HiDPI is active — variable refresh isn't usable while mirroring a fixed-rate virtual display (it breaks the hardware cursor). If the monitor offers its top rate only as a variable mode, the app uses the fastest *fixed* rate at native resolution instead, which may be lower. Turning Adaptive Sync off in the OSD lets the app pick the panel's top fixed rate, as long as the link can carry it
 - Every fractional preset mirrors a larger virtual display, and macOS scales it down to the panel. That trades a little sharpness for smaller text. The 2.0x presets and **5120x1440 at 1x** do not mirror: the app sets the monitor to one of its own modes and macOS remembers it
 - Pink flashes can appear with the fractional presets at 120 Hz. See Troubleshooting and [docs/pink-flashes.md](docs/pink-flashes.md)
-- On 1.2.7 and earlier the 2.0x preset did not hold on the base M5 and the base M6 I tested: the desktop falls back to 7680x2160 with very small text. Choose 3840x1080 in System Settings > Displays until the next version
+- **Settings > Stream in Place of Mirror (Experimental)**, new in 1.3.0, shows the virtual display on the monitor without the macOS mirror, which is where the pink flashes occur. It is off by default and needs macOS 14 and Screen Recording permission. It uses much more GPU time than the mirror and gives fewer than 120 updates each second. If it cannot run, the app uses the mirror. Measurements are in [docs/pink-flashes.md](docs/pink-flashes.md)
+- On 1.2.7 and earlier the 2.0x preset did not hold on the base M5 and the base M6 I tested: the desktop falls back to 7680x2160 with very small text. 1.3.0 sets the monitor to its own 3840x1080 HiDPI mode for this preset. To leave that mode, choose another resolution in System Settings > Displays
 - Monitor controls (brightness, contrast, volume) depend on the connection. On the 57" G9 the panel answers DDC/CI over the Mac's built-in HDMI port, and it stays silent over DisplayPort and USB-C. I measured both on an M4 Max. Over DisplayPort the EDID reads back, but no control code gets an answer and the panel ignores writes, so use the monitor's OSD there. The same panel answers DDC over DisplayPort on Linux with `ddcutil`, so the DisplayPort limit is on the macOS side. I did not test USB-C to HDMI adapters
 
 ## Troubleshooting
