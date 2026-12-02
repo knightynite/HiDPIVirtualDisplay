@@ -2780,9 +2780,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard VDMNativePixelSize(externalID, &nativeWidth, &nativeHeight) else { return false }
 
         var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
-        CGConfigureDisplayMirrorOfDisplay(config, externalID, kCGNullDirectDisplay)
-        guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
+        // macOS sometimes mirrors the panel by itself when the virtual display
+        // appears. Mirror-off fails when there is no mirror, so skip it then.
+        if CGDisplayIsInMirrorSet(externalID) != 0 {
+            guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+            CGConfigureDisplayMirrorOfDisplay(config, externalID, kCGNullDirectDisplay)
+            guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
+        }
         streamSavedPanelMode = CGDisplayCopyDisplayMode(externalID)
 
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
