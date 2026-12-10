@@ -16,9 +16,11 @@ func debugLog(_ message: String) {
     if let data = line.data(using: .utf8) {
         if FileManager.default.fileExists(atPath: logFile) {
             if let handle = FileHandle(forWritingAtPath: logFile) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                handle.closeFile()
+                // The older calls raise an exception when the write fails
+                // (a full disk), and that stops the app.
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+                try? handle.close()
             }
         } else {
             FileManager.default.createFile(atPath: logFile, contents: data)
@@ -734,6 +736,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var streamActive = false
     /// The panel's own mode from before the stream changed it.
     private var streamSavedPanelMode: CGDisplayMode?
+    /// The preset the current virtual display was made for.
+    private var virtualDisplayConfig: PresetConfig?
+    /// Times of the latest mode corrections on the virtual display.
+    private var virtualModeFixTimes: [Date] = []
+    private var virtualModeRecheckPending = false
+    private var lastPanelPlacement: Date?
     private let kKeepPrimaryDisplayKey = "keepExternalAsMainDisplay"  // Keep the external monitor as the main display (menu bar)
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
     private let kBoundMonitorModelKey = "boundMonitorModel"
@@ -1099,12 +1107,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
               let physical = findExternalDisplay() else {
             return false
         }
+        ensureVirtualDisplayMode()
         if streamActive {
             var healthy = false
             if #available(macOS 14.0, *) {
                 healthy = StreamPresenter.shared.isHealthy && CGDisplayMirrorsDisplay(physical) == kCGNullDirectDisplay
             }
-            if healthy { return true }
+            if healthy {
+                placePanelAtFarCorner(virtualID: currentVirtualID, externalID: physical)
+                return true
+            }
             debugLog("Stream is not intact, changing to the mirror")
             stopStream(restorePanel: false)
         }
@@ -1121,6 +1133,51 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             scheduleAdaptiveSyncRepin(target: physical, rate: rate)
         }
         return ok
+    }
+
+    /// Put the virtual display in the mode of its preset. macOS keeps the last
+    /// mode of the display and uses it again for the next one, and another app
+    /// can change it: PowerPoint was seen to set 800x600. No-op when the mode
+    /// is correct.
+    @discardableResult
+    func ensureVirtualDisplayMode() -> Bool {
+        guard currentVirtualID != 0, let config = virtualDisplayConfig,
+              let current = CGDisplayCopyDisplayMode(currentVirtualID) else { return true }
+        let width = Int(config.logicalWidth), height = Int(config.logicalHeight), pixelWidth = Int(config.width)
+        if current.width == width && current.height == height && current.pixelWidth == pixelWidth { return true }
+
+        let was = "\(current.width)x\(current.height) on \(current.pixelWidth)x\(current.pixelHeight) pixels"
+        // Another app can set the mode again each time. Keep the corrections
+        // few (one in 2 s, five in a minute) and look again later when one is
+        // skipped. Two change notifications also come for one mode change.
+        let now = Date()
+        virtualModeFixTimes.removeAll { now.timeIntervalSince($0) > 60 }
+        let tooMany = virtualModeFixTimes.count >= 5
+        if let last = virtualModeFixTimes.last, tooMany || now.timeIntervalSince(last) < 2 {
+            if !virtualModeRecheckPending {
+                virtualModeRecheckPending = true
+                if tooMany { debugLog("Virtual display \(currentVirtualID) is at \(was) again, looking again in 60 s") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + (tooMany ? 60 : 2.5)) { [weak self] in
+                    self?.virtualModeRecheckPending = false
+                    self?.ensureVirtualDisplayMode()
+                }
+            }
+            return false
+        }
+        virtualModeFixTimes.append(now)
+
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(currentVirtualID, options) as? [CGDisplayMode]) ?? []
+        guard let mode = modes.first(where: { $0.width == width && $0.height == height && $0.pixelWidth == pixelWidth }) else {
+            debugLog("WARNING: virtual display \(currentVirtualID) is at \(was) and has no \(width)x\(height) mode")
+            return false
+        }
+        var configRef: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configRef) == .success else { return false }
+        CGConfigureDisplayWithDisplayMode(configRef, currentVirtualID, mode, nil)
+        let result = CGCompleteDisplayConfiguration(configRef, .forSession)
+        debugLog("Virtual display \(currentVirtualID) was at \(was), set to \(width)x\(height): \(result == .success ? "ok" : "failed (\(result.rawValue))")")
+        return result == .success
     }
 
     /// On an Adaptive Sync panel, re-assert the fixed native mode AFTER the
@@ -2615,6 +2672,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         debugLog("Created virtual display: \(virtualID)")
         currentVirtualID = virtualID
+        virtualDisplayConfig = config
+        virtualModeFixTimes = []
 
         StatusWindowController.shared.updateStatus("Configuring display mirror...")
 
@@ -2633,6 +2692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         debugLog("Setting up mirror: \(virtualID) -> \(externalID)")
+        ensureVirtualDisplayMode()
         let manager = VirtualDisplayManager.shared()
         // Pin the physical target to the same rate the virtual was created at,
         // so the panel scans out at the requested rate instead of being left in
@@ -2812,6 +2872,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let panelBounds = CGDisplayBounds(externalID)
         debugLog("Stream: panel mode \(mode.pixelWidth)x\(mode.pixelHeight) @\(mode.refreshRate), panel origin (\(Int(panelBounds.origin.x)), \(Int(panelBounds.origin.y))), arranged: \(ok)")
         return ok
+    }
+
+    /// Put the panel back where only a corner touches the virtual display.
+    /// macOS moves it when the size of the virtual display changes. No-op when
+    /// the panel is there, or when the virtual display is not at its preset size.
+    func placePanelAtFarCorner(virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID) {
+        let virtualBounds = CGDisplayBounds(virtualID), panelBounds = CGDisplayBounds(externalID)
+        guard let preset = virtualDisplayConfig,
+              Int(virtualBounds.width) == Int(preset.logicalWidth), Int(virtualBounds.height) == Int(preset.logicalHeight) else { return }
+        if virtualBounds.origin == .zero && panelBounds.origin == CGPoint(x: virtualBounds.width, y: virtualBounds.height) { return }
+        // Once in 5 s: this call makes a change notification of its own.
+        if let last = lastPanelPlacement, Date().timeIntervalSince(last) < 5 { return }
+        lastPanelPlacement = Date()
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return }
+        CGConfigureDisplayOrigin(config, virtualID, 0, 0)
+        CGConfigureDisplayOrigin(config, externalID, Int32(virtualBounds.width), Int32(virtualBounds.height))
+        let result = CGCompleteDisplayConfiguration(config, .forAppOnly)
+        debugLog("Stream: panel was at (\(Int(panelBounds.origin.x)), \(Int(panelBounds.origin.y))), moved back to the corner: \(result == .success ? "ok" : "failed (\(result.rawValue))")")
     }
 
     /// Stop the stream. `restorePanel` puts the panel back in the mode it had
