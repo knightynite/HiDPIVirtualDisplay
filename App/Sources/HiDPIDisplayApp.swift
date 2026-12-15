@@ -2283,22 +2283,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return snapped
     }
 
+    func nativePixelSize(_ displayID: CGDirectDisplayID) -> CGSize? {
+        var width = 0, height = 0
+        guard VDMNativePixelSize(displayID, &width, &height) else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
     /// One-line summary of what the panel offers, written to the log whenever we
     /// set up a mirror. Bug reports about softness or refresh rate are almost
     /// always answered by this line, and asking a reporter to enumerate modes by
     /// hand is a round trip nobody enjoys.
-    func logPanelModeSummary(_ displayID: CGDirectDisplayID) {
-        var nativeWidth = 0, nativeHeight = 0
-        guard VDMNativePixelSize(displayID, &nativeWidth, &nativeHeight) else {
+    func logPanelModeSummary(_ displayID: CGDirectDisplayID) -> CGSize? {
+        guard let size = nativePixelSize(displayID) else {
             debugLog("Panel \(displayID): native size unreadable")
-            return
+            return nil
         }
+        let nativeWidth = Int(size.width), nativeHeight = Int(size.height)
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         let modes = (CGDisplayCopyAllDisplayModes(displayID, opts) as? [CGDisplayMode]) ?? []
         let atNative = nativeRefreshRates(displayID).map { Int($0.rounded()) }
         let anyRates = Set(modes.compactMap { $0.refreshRate > 0 ? Int($0.refreshRate.rounded()) : nil }).sorted()
         let vrrCount = modes.filter { VDMDisplayModeIsVRR(displayID, $0) }.count
         debugLog("Panel \(displayID): native \(nativeWidth)x\(nativeHeight), fixed rates at native \(atNative) Hz, all rates \(anyRates) Hz, adaptive sync \(vrrCount > 0 ? "ON (\(vrrCount) VRR modes)" : "off")")
+        return size
     }
 
     func createVirtualDisplayAsync(config: PresetConfig, generation: Int) {
@@ -2321,7 +2328,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         debugLog("Using external display: \(externalID)")
-        logPanelModeSummary(externalID)
+        let nativeSize = logPanelModeSummary(externalID)
 
         StatusWindowController.shared.updateStatus("Creating virtual display...")
 
@@ -2364,23 +2371,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         debugLog("Scheduling mirror in 3 seconds...")
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             autoreleasepool {
-                self?.performMirror(virtualID: virtualID, externalID: externalID, config: config, generation: generation)
+                self?.performMirror(virtualID: virtualID, externalID: externalID, config: config,
+                                    generation: generation, refreshRate: refreshRate, nativeSize: nativeSize)
             }
         }
     }
 
-    func performMirror(virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID, config: PresetConfig, generation: Int) {
+    func performMirror(virtualID: CGDirectDisplayID, externalID: CGDirectDisplayID, config: PresetConfig,
+                       generation: Int, refreshRate: Double, nativeSize: CGSize?) {
         guard generation == setupGeneration else {
             debugLog("Stale setup (mirror step) superseded, aborting")
             return
         }
         debugLog("Setting up mirror: \(virtualID) -> \(externalID)")
         let manager = VirtualDisplayManager.shared()
-        // Pin the physical target to the same rate the virtual was created at,
-        // so the panel scans out at the requested rate instead of being left in
-        // VRR mode (which can downgrade effective rate and break the cursor).
-        let pinRate = getDisplayRefreshRate(externalID)
-        let success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: pinRate)
+        // The link can re-enumerate while the virtual display initializes.
+        let success: Bool
+        if displayIsOnline(externalID), nativePixelSize(externalID) == nativeSize,
+           abs(getDisplayRefreshRate(externalID) - refreshRate) <= 0.5 {
+            success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: refreshRate)
+        } else {
+            debugLog("Panel \(externalID) went offline or changed native size or refresh rate before mirroring")
+            success = false
+        }
         debugLog("Mirror result: \(success)")
 
         // Setup is complete (whether successful or not)
@@ -2392,7 +2405,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             targetExternalDisplayID = externalID  // Track target for disconnect detection
             UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)  // Reset failure counter
             saveMonitorFingerprint(externalID)
-            scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate)
+            scheduleAdaptiveSyncRepin(target: externalID, rate: refreshRate)
             StatusWindowController.shared.updateStatus("HiDPI enabled: \(config.logicalWidth)x\(config.logicalHeight)")
             debugLog(">>> HiDPI setup complete, monitoring for disconnect")
 
@@ -2417,17 +2430,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let failCount = UserDefaults.standard.integer(forKey: kMirrorFailureCountKey) + 1
             UserDefaults.standard.set(failCount, forKey: kMirrorFailureCountKey)
 
-            if failCount < maxMirrorRetries {
+            if failCount < maxMirrorRetries && UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) {
                 // Allow retry — set wasDisconnected so periodic check will auto-apply
                 wasDisconnected = true
                 UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
                 debugLog("Mirror failure \(failCount)/\(maxMirrorRetries), will retry when monitor is ready")
                 StatusWindowController.shared.updateStatus("Waiting for display...")
             } else {
-                // Too many failures — stop the auto-retry loop
                 wasDisconnected = false
                 UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
-                debugLog("Mirror failed \(failCount) times, stopping auto-retry. Use menu to apply manually.")
+                debugLog("Mirror failed (attempt \(failCount)). Use menu to apply manually.")
                 StatusWindowController.shared.updateStatus("Setup failed — apply manually from menu")
             }
         }
