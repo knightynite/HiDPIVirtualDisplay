@@ -51,6 +51,10 @@ final class VirtualDisplayManager {
     }
     func destroyVirtualDisplay(_ id: UInt32) { destroyed = id }
 }
+func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -> Bool { false }
+// The display that the panel mirrors now. Hides the CoreGraphics function.
+var mirrorSource: UInt32 = 0
+func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { mirrorSource }
 final class Setup {
     var setupGeneration = 0, currentVirtualID: UInt32 = 0, targetExternalDisplayID: UInt32 = 0
     var isActive = false, isRestarting = false, isSettingUp = false, wasDisconnected = false
@@ -78,22 +82,45 @@ final class Setup {
     func reassertPreferencesAfterSetup() {}
     func verifyBackingScale(externalID: UInt32, config: PresetConfig) {}
     func rebuildMenu() {}
+    // Panel modes, the virtual display mode check and the stream option.
+    var virtualDisplayConfig: PresetConfig?
+    var virtualModeFixTimes: [Date] = []
+    var boundPanelNativeWidth = 0, boundPanelNativeHeight = 0
+    func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { false }
+    func applyPanelOwnMode(config: PresetConfig, externalID: UInt32) {}
+    @discardableResult func ensureVirtualDisplayMode() -> Bool { true }
+    struct MonitorMenu { func logSnapshot(_ log: (String) -> Void) {} }
+    let monitorMenu = MonitorMenu()
+    var stream = false, streamStarts = false, streamActive = false
+    func streamWanted() -> Bool { stream }
+    func beginStream(virtualID: UInt32, externalID: UInt32, rate: Double, generation: Int,
+                     completion: @escaping (Bool) -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now()) {
+            self.streamActive = self.streamStarts
+            completion(self.streamStarts)
+        }
+    }
+    func stopStream(restorePanel: Bool) { streamActive = false }
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'
 var failures = 0, checks = 0
 for wake in [true, false] {
-    for change in ["stable", "offline", "rate", "grid", "manual", "fractional", "unknown", "lost size", "superseded"] {
+    for change in ["stable", "offline", "rate", "grid", "manual", "fractional", "unknown", "lost size", "superseded",
+                   "deep mirror", "stream", "stream fallback", "stream fallback rate"] {
         checks += 1
         DispatchQueue.pending = []
+        mirrorSource = 0
         let manager = VirtualDisplayManager.shared()
         manager.pinned = nil
         manager.destroyed = nil
         UserDefaults.autoApply = change != "manual"
         let app = Setup()
         if change == "unknown" { app.size = nil }
+        app.stream = change.hasPrefix("stream")
+        app.streamStarts = change == "stream"
         let preset = "g9-57-4800x1350"
         if wake {
             app.assessDisplayStateAfterWake(preset: preset, attempt: 1, generation: 0)
@@ -109,12 +136,21 @@ for wake in [true, false] {
         case "rate", "manual": app.rate = 60
         case "grid": app.size = CGSize(width: 5120, height: 1440)
         case "superseded": app.setupGeneration += 1
+        // The panel left the online list because it mirrors the new display already.
+        case "deep mirror": app.online = false; mirrorSource = 42
         default: break
         }
         DispatchQueue.advance()
+        if app.stream {
+            // The stream start is pending. The panel can change before it ends.
+            if change == "stream fallback rate" { app.rate = 60 }
+            DispatchQueue.advance()
+        }
         var ok: Bool
         switch change {
-        case "stable", "fractional", "unknown": ok = manager.pinned == 120 && app.isActive && manager.destroyed == nil
+        case "stable", "fractional", "unknown", "deep mirror", "stream fallback":
+            ok = manager.pinned == 120 && app.isActive && manager.destroyed == nil
+        case "stream": ok = manager.pinned == nil && app.isActive && app.streamActive && manager.destroyed == nil
         case "superseded": ok = manager.pinned == nil && manager.destroyed == nil
         default: ok = manager.pinned == nil && manager.destroyed == 42 && app.wasDisconnected == UserDefaults.autoApply && !app.isSettingUp
         }
