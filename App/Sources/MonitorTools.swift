@@ -3,8 +3,9 @@
 //
 // Everything here is read from the I/O Registry or sent over the display's
 // I2C channel through IOAVService. IOAVService is private API, so its symbols
-// are resolved at run time: if a macOS release drops them, the Monitor menu
-// says the controls are unavailable and the rest of the app is unaffected.
+// are resolved at run time: if a macOS release drops them, the Monitor
+// Controls menu says the controls are unavailable and the rest of the app is
+// unaffected. The controls are experimental and are offered for a G9 only.
 
 import AppKit
 import CoreGraphics
@@ -23,6 +24,17 @@ struct MonitorContext {
     var nativeWidth = 0                    // panel native pixels (0 = unknown)
     var nativeHeight = 0
     var refreshRate: Double = 0
+    var isG9 = false                       // the monitor controls are offered for a G9 only
+
+    /// A Samsung panel with the native size of a G9 (57": 7680x2160, 49": 5120x1440),
+    /// or with a product ID that the 57" G9 was seen to report. The ID changes
+    /// with the connection and the mode (0x7476 and 0x747A on DisplayPort,
+    /// 0x73D0 on HDMI), and a slow link may not offer the native size.
+    static func isG9Panel(vendor: UInt32, model: UInt32, nativeWidth: Int, nativeHeight: Int) -> Bool {
+        guard vendor == 0x4C2D else { return false }   // "SAM"
+        if (nativeWidth == 7680 && nativeHeight == 2160) || (nativeWidth == 5120 && nativeHeight == 1440) { return true }
+        return [0x7476, 0x747A, 0x73D0].contains(model)
+    }
 }
 
 // MARK: - DDC/CI
@@ -422,7 +434,8 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
         let controls = self.controls
         DDCControl.shared.queue.async { [weak self] in
             var values: [(String, UInt8, DDCControl.Value)] = []
-            if context.displayID != 0, DDCControl.shared.open(vendor: context.vendor, model: context.model) {
+            // No DDC traffic to a monitor that is not a G9.
+            if context.isG9, DDCControl.shared.open(vendor: context.vendor, model: context.model) {
                 for control in controls {
                     if let value = DDCControl.shared.read(control.code), value.maximum > 0 {
                         values.append((control.title, control.code, value))
@@ -435,6 +448,8 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
                 menu.removeAllItems()
                 if context.displayID == 0 {
                     menu.addItem(Self.info("No external monitor found"))
+                } else if !context.isG9 {
+                    menu.addItem(Self.info("Monitor controls are for Samsung G9 monitors"))
                 } else if values.isEmpty {
                     menu.addItem(Self.info("Monitor controls: not available on this connection"))
                     menu.addItem(Self.info("The monitor did not answer DDC/CI. HDMI may work where DisplayPort does not"))
@@ -517,8 +532,8 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
         guard let context = contextProvider?(), context.displayID != 0 else { return }
         let controls = self.controls
         DDCControl.shared.queue.async {
-            var ddc = "DDC/CI: no answer"
-            if DDCControl.shared.open(vendor: context.vendor, model: context.model) {
+            var ddc = context.isG9 ? "DDC/CI: no answer" : "DDC/CI: not read, the monitor is not a G9"
+            if context.isG9, DDCControl.shared.open(vendor: context.vendor, model: context.model) {
                 let parts = controls.compactMap { control -> String? in
                     guard let value = DDCControl.shared.read(control.code) else { return nil }
                     return "\(control.title.lowercased()) \(value.current)/\(value.maximum)"

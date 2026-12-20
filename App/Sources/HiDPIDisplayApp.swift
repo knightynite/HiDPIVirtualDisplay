@@ -706,7 +706,7 @@ struct HiDPIDisplayApp: App {
     }
 }
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var currentPresetName = ""
     private var isActive = false
@@ -721,6 +721,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var boundPanelNativeWidth = 0
     private var boundPanelNativeHeight = 0
     private let monitorMenu = MonitorMenuController()
+    private weak var monitorControlsItem: NSMenuItem?
 
     // State persistence keys
     private let kLastPresetKey = "lastActivePreset"
@@ -1901,13 +1902,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        // Monitor submenu: DDC controls. Diagnostics submenu: link readout and
-        // pink-box risk estimate.
+        // Monitor Controls submenu: DDC controls, experimental, shown for a G9
+        // only. Diagnostics submenu: link readout and pink-box risk estimate.
         // Filled in when it opens, see MonitorTools.swift.
         monitorMenu.contextProvider = { [weak self] in self?.monitorContext() ?? MonitorContext() }
-        let monitorItem = NSMenuItem(title: "Monitor", action: nil, keyEquivalent: "")
+        let monitorItem = NSMenuItem(title: "Monitor Controls (Experimental)", action: nil, keyEquivalent: "")
         monitorItem.submenu = monitorMenu.makeMenu()
+        monitorItem.isHidden = !g9IsPresent()
         menu.addItem(monitorItem)
+        monitorControlsItem = monitorItem
+        menu.delegate = self
 
         let diagnosticsItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         diagnosticsItem.submenu = monitorMenu.makeDiagnosticsMenu()
@@ -2007,6 +2011,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.menu = menu
     }
 
+    /// The monitor can change between two rebuilds of the menu, so the
+    /// Monitor Controls row is checked again each time the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        monitorControlsItem?.isHidden = !g9IsPresent()
+    }
+
+    /// True when the monitor is a Samsung G9. It writes nothing to the log,
+    /// because the menu asks at each open.
+    func g9IsPresent() -> Bool {
+        if isActive && targetExternalDisplayID != 0 { return monitorContext().isG9 }
+        var list = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(32, &list, &count) == .success else { return false }
+        for id in list.prefix(Int(count)) where CGDisplayVendorNumber(id) == 0x4C2D {
+            var width = 0, height = 0
+            if !VDMNativePixelSize(id, &width, &height) {
+                width = 0
+                height = 0
+            }
+            if MonitorContext.isG9Panel(vendor: 0x4C2D, model: CGDisplayModelNumber(id), nativeWidth: width, nativeHeight: height) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Panel and mirror state for the Monitor submenu, read when it opens.
     func monitorContext() -> MonitorContext {
         var context = MonitorContext()
@@ -2027,6 +2057,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         context.nativeWidth = width
         context.nativeHeight = height
+        // A mirrored panel can be offline, and its vendor is then not readable.
+        // The preset was applied to the saved monitor, so that one counts.
+        var gateVendor = context.vendor, gateModel = context.model
+        if mirrored, gateVendor != 0x4C2D, UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil {
+            gateVendor = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey))
+            gateModel = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorModelKey))
+        }
+        context.isG9 = MonitorContext.isG9Panel(vendor: gateVendor, model: gateModel, nativeWidth: width, nativeHeight: height)
 
         if context.hiDPIActive, let mode = CGDisplayCopyDisplayMode(currentVirtualID) {
             context.virtualWidth = mode.pixelWidth
