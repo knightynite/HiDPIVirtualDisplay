@@ -82,6 +82,10 @@ final class Setup {
     func reassertPreferencesAfterSetup() {}
     func verifyBackingScale(externalID: UInt32, config: PresetConfig) {}
     func rebuildMenu() {}
+    func suppressArrangementSaving(for seconds: Double = 4.0) {}
+    func saveCurrentDisplayArrangement(force: Bool = false) {}
+    func scheduleSaveDisplayArrangement() {}
+    @discardableResult func restoreDisplayArrangement() -> Bool { false }
     // Panel modes, the virtual display mode check and the stream option.
     var virtualDisplayConfig: PresetConfig?
     var virtualModeFixTimes: [Date] = []

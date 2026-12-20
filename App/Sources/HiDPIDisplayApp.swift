@@ -1310,8 +1310,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 debugLog("Physical monitor still connected: \(realMonitor!)")
                 let physical = findExternalDisplay()
-                let mirrorBroken = (physical != nil && CGDisplayMirrorsDisplay(physical!) != currentVirtualID)
+                // The stream has no mirror. There, only a stream that ended and
+                // gave way to the mirror counts as a re-attach.
+                let wasStreaming = streamActive
+                let mirrorWasBroken = !wasStreaming && physical != nil && CGDisplayMirrorsDisplay(physical!) != currentVirtualID
                 let mirrorOk = ensureMirrorIntact()
+                let mirrorBroken = mirrorWasBroken || (wasStreaming && !streamActive)
                 // If this notification was the panel dropping into the deep
                 // (offline) Adaptive Sync mirror, restore the fixed mode.
                 repinIfDeepMirrorFormed()
