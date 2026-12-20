@@ -137,7 +137,8 @@ for wake in [true, false] {
         case "grid": app.size = CGSize(width: 5120, height: 1440)
         case "superseded": app.setupGeneration += 1
         // The panel left the online list because it mirrors the new display already.
-        case "deep mirror": app.online = false; mirrorSource = 42
+        // Its modes are unreadable in that state, so the size and the rate are too.
+        case "deep mirror": app.online = false; mirrorSource = 42; app.size = nil; app.rate = 60
         default: break
         }
         DispatchQueue.advance()
