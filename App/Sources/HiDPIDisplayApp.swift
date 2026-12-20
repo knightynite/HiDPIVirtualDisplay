@@ -736,6 +736,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var streamActive = false
     /// The panel's own mode from before the stream changed it.
     private var streamSavedPanelMode: CGDisplayMode?
+    /// The panel that mode belongs to. The setup target is not known yet when a first setup fails.
+    private var streamPanelID: CGDirectDisplayID = 0
     /// The preset the current virtual display was made for.
     private var virtualDisplayConfig: PresetConfig?
     /// Times of the latest mode corrections on the virtual display.
@@ -2882,6 +2884,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             guard CGCompleteDisplayConfiguration(config, .forAppOnly) == .success else { return false }
         }
         streamSavedPanelMode = CGDisplayCopyDisplayMode(externalID)
+        streamPanelID = externalID
 
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(externalID, options) as? [CGDisplayMode] else { return false }
@@ -2936,7 +2939,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             StreamPresenter.shared.onStopped = nil
             StreamPresenter.shared.stop()
         }
-        let panel = targetExternalDisplayID
+        let panel = streamPanelID != 0 ? streamPanelID : targetExternalDisplayID
+        streamPanelID = 0
         if restorePanel, let mode = streamSavedPanelMode, panel != 0,
            CGDisplayMirrorsDisplay(panel) == kCGNullDirectDisplay {
             var config: CGDisplayConfigRef?
