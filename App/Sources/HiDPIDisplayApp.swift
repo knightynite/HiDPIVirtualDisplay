@@ -2703,6 +2703,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         debugLog("Setting up mirror: \(virtualID) -> \(externalID)")
+        // First, as before the panel check was added: the panel can mirror the
+        // virtual display already, and the stored mode is corrected in any case.
+        ensureVirtualDisplayMode()
         let manager = VirtualDisplayManager.shared()
         // The link can re-enumerate while the virtual display initializes.
         guard panelStillMatches(externalID, source: virtualID, rate: refreshRate, nativeSize: nativeSize) else {
@@ -2711,7 +2714,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             finishSetup(success: false, virtualID: virtualID, externalID: externalID, config: config, pinRate: refreshRate)
             return
         }
-        ensureVirtualDisplayMode()
         // Pin the physical target to the rate the virtual display was created at,
         // so the panel scans out at the requested rate instead of being left in
         // VRR mode (which can downgrade effective rate and break the cursor).
