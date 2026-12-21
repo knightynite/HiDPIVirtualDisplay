@@ -59,8 +59,8 @@ for (name, vendor, model, mirrored, savedVendor, savedModel, expected) in gateCa
 // Which EDID the DDC connection accepts: (EDID vendor, EDID model, asked vendor, asked model).
 let edidCases: [(String, UInt32, UInt32, UInt32, UInt32, DDCControl.EDIDMatch)] = [
     ("the G9 that was asked for", 0x4C2D, 0x73D0, 0x4C2D, 0x73D0, .exact),
-    ("the 57-inch G9 under another of its product IDs", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .exact),
-    ("the 57-inch G9 after its product ID changed, saved 0x7476", 0x4C2D, 0x747A, 0x4C2D, 0x7476, .exact),
+    ("the 57-inch G9 under another of its product IDs", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .otherG9ID),
+    ("the 57-inch G9 after its product ID changed, saved 0x7476", 0x4C2D, 0x747A, 0x4C2D, 0x7476, .otherG9ID),
     ("a Samsung monitor with an unknown product ID, asked for by that ID", 0x4C2D, 0x7100, 0x4C2D, 0x7100, .exact),
     ("a 57-inch G9 ID in the EDID, another Samsung model was asked for", 0x4C2D, 0x7476, 0x4C2D, 0x7100, .none),
     ("an LG monitor that was asked for", 0x1E6D, 0x5BEF, 0x1E6D, 0x5BEF, .none),
@@ -76,6 +76,36 @@ for (name, edidVendor, edidModel, vendor, model, expected) in edidCases {
     if got != expected {
         failures += 1
         print("FAIL \(name): \(got), expected \(expected)")
+    }
+}
+
+// Which of the connected EDIDs gets the commands: (name, EDIDs in the order the system lists them, asked model, index).
+let samsung: UInt32 = 0x4C2D
+let pickCases: [(String, [(vendor: UInt32, model: UInt32)], UInt32, UInt32, Int?)] = [
+    ("one G9 on two cables, DisplayPort listed first, the mirror is on HDMI",
+     [(samsung, 0x7476), (samsung, 0x73D0)], samsung, 0x73D0, 1),
+    ("one G9 on two cables, HDMI listed first, the mirror is on HDMI",
+     [(samsung, 0x73D0), (samsung, 0x7476)], samsung, 0x73D0, 0),
+    ("one G9 on two cables, the mirror is on DisplayPort",
+     [(samsung, 0x7476), (samsung, 0x73D0)], samsung, 0x7476, 0),
+    ("the same ID after two other 57-inch G9 IDs",
+     [(samsung, 0x747A), (samsung, 0x7476), (samsung, 0x73D0)], samsung, 0x73D0, 2),
+    ("one G9 whose product ID changed since the save",
+     [(samsung, 0x7476)], samsung, 0x747A, 0),
+    ("an LG monitor and the G9 under another product ID",
+     [(0x1E6D, 0x5BEF), (samsung, 0x7476)], samsung, 0x73D0, 1),
+    ("an LG monitor and a Samsung monitor of another model",
+     [(0x1E6D, 0x5BEF), (samsung, 0x7100)], samsung, 0x73D0, nil),
+    ("two cables, panel not named",
+     [(samsung, 0x7476), (samsung, 0x73D0)], 0, 0, nil),
+    ("no external EDID", [], samsung, 0x73D0, nil),
+]
+for (name, edids, vendor, model, expected) in pickCases {
+    checks += 1
+    let got = DDCControl.pickEDID(edids, vendor: vendor, model: model)
+    if got != expected {
+        failures += 1
+        print("FAIL \(name): index \(String(describing: got)), expected \(String(describing: expected))")
     }
 }
 print("\(failures) failures in \(checks) monitor gate checks")

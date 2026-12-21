@@ -104,6 +104,8 @@ final class DDCControl {
 
     /// Find the external AV service whose EDID matches the panel. Call on `queue`.
     /// Only a Samsung EDID with the vendor and model that the caller names is accepted.
+    /// The function reads every external EDID first, because a 57" G9 on two
+    /// cables shows two EDIDs and only one of them has the model of the caller.
     @discardableResult
     func open(vendor: UInt32, model: UInt32) -> Bool {
         service = nil
@@ -114,6 +116,7 @@ final class DDCControl {
         }
         defer { IOObjectRelease(iterator) }
         openedEDID = nil
+        var found: [(av: CFTypeRef, vendor: UInt32, model: UInt32)] = []
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
             let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?
@@ -124,17 +127,34 @@ final class DDCControl {
                   Array(edid[0..<8]) == [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] else { continue }
             let edidVendor = (UInt32(edid[8]) << 8) | UInt32(edid[9])
             let edidModel = UInt32(edid[10]) | (UInt32(edid[11]) << 8)
-            guard DDCControl.edidMatch(edidVendor: edidVendor, edidModel: edidModel, vendor: vendor, model: model) == .exact else {
-                continue
-            }
-            service = av
-            openedEDID = (edidVendor, edidModel)
-            return true
+            found.append((av, edidVendor, edidModel))
         }
-        return false
+        guard let index = DDCControl.pickEDID(found.map { ($0.vendor, $0.model) }, vendor: vendor, model: model) else {
+            return false
+        }
+        service = found[index].av
+        openedEDID = (found[index].vendor, found[index].model)
+        return true
     }
 
-    enum EDIDMatch { case exact, none }
+    /// Which of the connected EDIDs gets the commands: the index, or nil for none.
+    /// The EDID with the model that the caller names is first. A 57" G9 on two
+    /// cables shows one EDID for each cable, with two product IDs, and the
+    /// monitor answers DDC/CI on one of them only. Without that EDID, the first
+    /// EDID with another product ID of the 57" G9 gets the commands.
+    static func pickEDID(_ edids: [(vendor: UInt32, model: UInt32)], vendor: UInt32, model: UInt32) -> Int? {
+        var otherID: Int?
+        for (index, edid) in edids.enumerated() {
+            switch edidMatch(edidVendor: edid.vendor, edidModel: edid.model, vendor: vendor, model: model) {
+            case .exact: return index
+            case .otherG9ID: if otherID == nil { otherID = index }
+            case .none: break
+            }
+        }
+        return otherID
+    }
+
+    enum EDIDMatch { case exact, otherG9ID, none }
 
     /// May the monitor with this EDID get DDC/CI commands? Only a Samsung EDID
     /// with the vendor and model that the caller names. The controls are for a
@@ -142,12 +162,13 @@ final class DDCControl {
     /// monitor is connected. A caller that cannot name the panel gets no
     /// monitor: a second Samsung monitor must not get the commands.
     /// The 57" G9 changes its product ID with the connection and the mode, so a
-    /// saved ID can be an older ID of the same monitor. Those IDs count as one model.
+    /// saved ID can be an older ID of the same monitor. Those IDs count as one model,
+    /// but `pickEDID` takes an EDID with the same ID first.
     static func edidMatch(edidVendor: UInt32, edidModel: UInt32, vendor: UInt32, model: UInt32) -> EDIDMatch {
         guard edidVendor == 0x4C2D, vendor == 0x4C2D else { return .none }
         if edidModel == model { return .exact }
         let ids = MonitorContext.g9ProductIDs
-        return ids.contains(edidModel) && ids.contains(model) ? .exact : .none
+        return ids.contains(edidModel) && ids.contains(model) ? .otherG9ID : .none
     }
 
     /// Read one VCP code. Call on `queue`. nil = no valid answer or unsupported.
