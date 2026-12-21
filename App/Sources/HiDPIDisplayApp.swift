@@ -2241,6 +2241,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             debugLog("Arrangement: save skipped, a restore waits until another app releases the monitor")
             return
         }
+        // With the monitor gone, macOS moves the other displays to a layout of
+        // its own. That layout is not the arrangement of the user. A monitor in
+        // a hardware mirror can be absent from the online list, so the mirror
+        // is checked first.
+        if isActive && currentVirtualID != 0 && targetExternalDisplayID != 0
+            && CGDisplayMirrorsDisplay(targetExternalDisplayID) != currentVirtualID
+            && !displayIsOnline(targetExternalDisplayID) {
+            debugLog("Arrangement: save skipped, the monitor is not connected")
+            return
+        }
 
         let now = Date()
         guard now >= suppressArrangementSaveUntil else {
