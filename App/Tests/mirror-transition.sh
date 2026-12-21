@@ -31,7 +31,7 @@ struct DispatchQueue {
     func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) {
         Self.pending.append(execute)
     }
-    static func advance() { pending.removeFirst()() }
+    static func advance() { if !pending.isEmpty { pending.removeFirst()() } }
 }
 final class VirtualDisplayManager {
     static let instance = VirtualDisplayManager()
@@ -63,11 +63,13 @@ final class Setup {
     let kAutoApplyOnConnectKey = "auto", kLastPresetKey = "preset"
     func scheduleDisconnectConfirmation() {}
     func repinIfDeepMirrorFormed() {}
-    // The mirror check. Awake, the real one also ends the wait of a stream that ended asleep.
+    // The mirror check. As in the real one, a stream that ended asleep gets no mirror
+    // while the screens sleep, and its wait ends only when the mirror is there.
     var mirrorIntact = false, mirrorChecks = 0
     @discardableResult func ensureMirrorIntact() -> Bool {
+        if streamFallbackPending && screensAsleep { return false }
         mirrorChecks += 1
-        if streamFallbackPending && !screensAsleep { streamFallbackPending = false }
+        if streamFallbackPending && mirrorIntact { streamFallbackPending = false }
         return mirrorIntact
     }
     var online = true, rate = 120.0
@@ -191,11 +193,14 @@ for wake in [true, false] {
 // A stream that ends while the screens are asleep. A display that is asleep takes no
 // mirror, so the app waits for the wake. Cases: the mirror starts after the wake, it does
 // not start, the monitor shows up late, and a stream that ends with the screens awake.
-for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor late", "awake"] {
+for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor late", "awake",
+               "asleep, display change first after the wake", "asleep, display change first, no mirror",
+               "asleep, wake assessment while asleep again"] {
     checks += 1
     DispatchQueue.pending = []
     let manager = VirtualDisplayManager.shared()
     manager.pinned = nil
+    manager.destroyed = nil
     let app = Setup()
     app.isActive = true
     app.currentVirtualID = 42
@@ -212,10 +217,24 @@ for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor la
         app.handleDisplayConfigurationChange()
         app.finishStreamFallback(attempt: 1)
         ok = ok && app.mirrorChecks == 0 && manager.pinned == nil && DispatchQueue.pending.isEmpty
+        if change == "asleep, wake assessment while asleep again" {
+            // A system wake, and the screens sleep again before the assessment looks.
+            app.isSettingUp = true
+            app.assessDisplayStateAfterWake(preset: "g9-57-4800x1350", attempt: 1, generation: app.setupGeneration)
+            ok = ok && app.mirrorChecks == 0 && !app.isSettingUp && app.streamFallbackPending && manager.destroyed == nil
+        }
         app.screensAsleep = false
-        app.mirrorIntact = change != "asleep, no mirror after the wake"
+        app.mirrorIntact = !change.hasSuffix("no mirror after the wake") && !change.hasSuffix("no mirror")
         app.relaunchAllowed = !app.mirrorIntact
-        if change == "asleep, monitor late" {
+        if change.contains("display change first") {
+            // The display change comes before the timer from the screen wake.
+            mirrorSource = 0
+            app.handleDisplayConfigurationChange()
+            ok = ok && app.relaunches == (app.mirrorIntact ? 0 : 1) && !app.streamFallbackPending
+                && app.mirrorChecks == (app.mirrorIntact ? 1 : 2)
+            app.mirrorChecks = 1
+            app.finishStreamFallback(attempt: 1)   // the timer finds nothing to do
+        } else if change == "asleep, monitor late" {
             app.external = nil
             app.finishStreamFallback(attempt: 1)
             ok = ok && app.mirrorChecks == 0 && DispatchQueue.pending.count == 1
@@ -229,6 +248,43 @@ for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor la
     if !ok {
         failures += 1
         print("FAIL stream ended \(change): checks=\(app.mirrorChecks) pin=\(String(describing: manager.pinned)) restarts=\(app.relaunches)")
+    }
+}
+// The timer from the screen wake: with nothing to do it does nothing, it waits for a
+// setup that runs, and it gives up without a restart when no monitor shows up.
+for change in ["nothing waits", "a setup runs", "no monitor shows up"] {
+    checks += 1
+    DispatchQueue.pending = []
+    let app = Setup()
+    app.isActive = true
+    app.currentVirtualID = 42
+    app.mirrorIntact = false
+    app.relaunchAllowed = true   // a restart here is an error, and the checks below count it
+    var ok: Bool
+    switch change {
+    case "nothing waits":
+        app.finishStreamFallback(attempt: 1)
+        ok = app.mirrorChecks == 0 && app.relaunches == 0 && DispatchQueue.pending.isEmpty
+    case "a setup runs":
+        app.streamFallbackPending = true
+        app.mirrorIntact = true
+        app.isSettingUp = true
+        app.finishStreamFallback(attempt: 1)
+        ok = app.mirrorChecks == 0 && DispatchQueue.pending.count == 1 && app.streamFallbackPending
+        app.isSettingUp = false
+        DispatchQueue.advance()
+        ok = ok && app.mirrorChecks == 1 && !app.streamFallbackPending && app.relaunches == 0
+    default:
+        app.streamFallbackPending = true
+        app.external = nil
+        app.finishStreamFallback(attempt: 1)
+        var rounds = 0
+        while !DispatchQueue.pending.isEmpty && rounds < 20 { DispatchQueue.advance(); rounds += 1 }
+        ok = rounds == 7 && app.mirrorChecks == 0 && app.relaunches == 0 && app.streamFallbackPending
+    }
+    if !ok {
+        failures += 1
+        print("FAIL wake timer, \(change): checks=\(app.mirrorChecks) restarts=\(app.relaunches) waits=\(app.streamFallbackPending)")
     }
 }
 print("\(failures) failures in \(checks) mirror transition checks")
