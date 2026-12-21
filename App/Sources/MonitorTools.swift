@@ -25,6 +25,8 @@ struct MonitorContext {
     var nativeHeight = 0
     var refreshRate: Double = 0
     var isG9 = false                       // the monitor controls are offered for a G9 only
+    var gateVendor: UInt32 = 0             // the monitor that the G9 check named. DDC/CI
+    var gateModel: UInt32 = 0              // commands go to this vendor and model only.
 
     /// A Samsung panel with the native size of a G9 (57": 7680x2160, 49": 5120x1440),
     /// or with a product ID that the 57" G9 was seen to report. The ID changes
@@ -98,7 +100,7 @@ final class DDCControl {
     private(set) var openedEDID: (vendor: UInt32, model: UInt32)?
 
     /// Find the external AV service whose EDID matches the panel. Call on `queue`.
-    /// Only a Samsung EDID is accepted. vendor/model of 0 accepts the first one.
+    /// Only a Samsung EDID with the vendor and model that the caller names is accepted.
     @discardableResult
     func open(vendor: UInt32, model: UInt32) -> Bool {
         service = nil
@@ -108,8 +110,6 @@ final class DDCControl {
             return false
         }
         defer { IOObjectRelease(iterator) }
-        var fallback: CFTypeRef?
-        var fallbackEDID: (vendor: UInt32, model: UInt32)?
         openedEDID = nil
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
@@ -121,37 +121,26 @@ final class DDCControl {
                   Array(edid[0..<8]) == [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] else { continue }
             let edidVendor = (UInt32(edid[8]) << 8) | UInt32(edid[9])
             let edidModel = UInt32(edid[10]) | (UInt32(edid[11]) << 8)
-            switch DDCControl.edidMatch(edidVendor: edidVendor, edidModel: edidModel, vendor: vendor, model: model) {
-            case .exact:
-                service = av
-                openedEDID = (edidVendor, edidModel)
-                return true
-            case .fallback:
-                if fallback == nil { fallback = av; fallbackEDID = (edidVendor, edidModel) }
-            case .none:
+            guard DDCControl.edidMatch(edidVendor: edidVendor, edidModel: edidModel, vendor: vendor, model: model) == .exact else {
                 continue
             }
-        }
-        // No exact match: only fall back when the caller could not name the panel.
-        if vendor == 0, let av = fallback {
             service = av
-            openedEDID = fallbackEDID
+            openedEDID = (edidVendor, edidModel)
             return true
         }
         return false
     }
 
-    enum EDIDMatch { case exact, fallback, none }
+    enum EDIDMatch { case exact, none }
 
     /// May the monitor with this EDID get DDC/CI commands? Only a Samsung EDID
-    /// can: the controls are for a G9, and the caller's check can rest on a
-    /// saved monitor while another monitor is connected. With a vendor, the
-    /// EDID must be that vendor and model. With vendor 0 the caller could not
-    /// name the panel, and the first Samsung EDID is the fallback.
+    /// with the vendor and model that the caller names. The controls are for a
+    /// G9, and the caller's check can rest on a saved monitor while another
+    /// monitor is connected. A caller that cannot name the panel gets no
+    /// monitor: a second Samsung monitor must not get the commands.
     static func edidMatch(edidVendor: UInt32, edidModel: UInt32, vendor: UInt32, model: UInt32) -> EDIDMatch {
         guard edidVendor == 0x4C2D else { return .none }
-        if vendor != 0 { return edidVendor == vendor && edidModel == model ? .exact : .none }
-        return .fallback
+        return edidVendor == vendor && edidModel == model ? .exact : .none
     }
 
     /// Read one VCP code. Call on `queue`. nil = no valid answer or unsupported.
@@ -477,7 +466,7 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
         DDCControl.shared.queue.async { [weak self] in
             var values: [(String, UInt8, DDCControl.Value)] = []
             // No DDC traffic to a monitor that is not a G9.
-            if context.isG9, DDCControl.shared.open(vendor: context.vendor, model: context.model) {
+            if context.isG9, DDCControl.shared.open(vendor: context.gateVendor, model: context.gateModel) {
                 for control in controls {
                     if let value = DDCControl.shared.read(control.code), value.maximum > 0 {
                         values.append((control.title, control.code, value))
@@ -575,7 +564,7 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
         let controls = self.controls
         DDCControl.shared.queue.async {
             var ddc = context.isG9 ? "DDC/CI: no answer" : "DDC/CI: not read, the monitor is not a G9"
-            if context.isG9, DDCControl.shared.open(vendor: context.vendor, model: context.model) {
+            if context.isG9, DDCControl.shared.open(vendor: context.gateVendor, model: context.gateModel) {
                 let parts = controls.compactMap { control -> String? in
                     guard let value = DDCControl.shared.read(control.code) else { return nil }
                     return "\(control.title.lowercased()) \(value.current)/\(value.maximum)"

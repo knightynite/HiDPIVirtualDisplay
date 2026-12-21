@@ -62,7 +62,9 @@ let edidCases: [(String, UInt32, UInt32, UInt32, UInt32, DDCControl.EDIDMatch)] 
     ("a G9 with another product ID", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .none),
     ("an LG monitor that was asked for", 0x1E6D, 0x5BEF, 0x1E6D, 0x5BEF, .none),
     ("an LG monitor, panel not named", 0x1E6D, 0x5BEF, 0, 0, .none),
-    ("a Samsung monitor, panel not named", 0x4C2D, 0x73D0, 0, 0, .fallback),
+    ("a Samsung monitor, panel not named", 0x4C2D, 0x73D0, 0, 0, .none),
+    ("a Samsung monitor of another model, the saved G9 was asked for", 0x4C2D, 0x7100, 0x4C2D, 0x7476, .none),
+    ("the G9 on DisplayPort, asked for by its saved identity", 0x4C2D, 0x7476, 0x4C2D, 0x7476, .exact),
     ("a Samsung monitor, vendor not in the list", 0x4C2D, 0x73D0, 0xFFFFFFFF, 0xFFFFFFFF, .none),
 ]
 for (name, edidVendor, edidModel, vendor, model, expected) in edidCases {

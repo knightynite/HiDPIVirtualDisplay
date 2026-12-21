@@ -2173,6 +2173,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gate = MonitorContext.gateIdentity(liveVendor: context.vendor, liveModel: context.model, mirrored: mirrored,
                                                savedVendor: savedVendor, savedModel: savedModel)
         context.isG9 = MonitorContext.isG9Panel(vendor: gate.vendor, model: gate.model, nativeWidth: width, nativeHeight: height)
+        context.gateVendor = gate.vendor
+        context.gateModel = gate.model
 
         if context.hiDPIActive, let mode = CGDisplayCopyDisplayMode(currentVirtualID) {
             context.virtualWidth = mode.pixelWidth
