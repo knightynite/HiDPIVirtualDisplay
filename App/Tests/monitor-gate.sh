@@ -59,7 +59,10 @@ for (name, vendor, model, mirrored, savedVendor, savedModel, expected) in gateCa
 // Which EDID the DDC connection accepts: (EDID vendor, EDID model, asked vendor, asked model).
 let edidCases: [(String, UInt32, UInt32, UInt32, UInt32, DDCControl.EDIDMatch)] = [
     ("the G9 that was asked for", 0x4C2D, 0x73D0, 0x4C2D, 0x73D0, .exact),
-    ("a G9 with another product ID", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .none),
+    ("the 57-inch G9 under another of its product IDs", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .exact),
+    ("the 57-inch G9 after its product ID changed, saved 0x7476", 0x4C2D, 0x747A, 0x4C2D, 0x7476, .exact),
+    ("a Samsung monitor with an unknown product ID, asked for by that ID", 0x4C2D, 0x7100, 0x4C2D, 0x7100, .exact),
+    ("a 57-inch G9 ID in the EDID, another Samsung model was asked for", 0x4C2D, 0x7476, 0x4C2D, 0x7100, .none),
     ("an LG monitor that was asked for", 0x1E6D, 0x5BEF, 0x1E6D, 0x5BEF, .none),
     ("an LG monitor, panel not named", 0x1E6D, 0x5BEF, 0, 0, .none),
     ("a Samsung monitor, panel not named", 0x4C2D, 0x73D0, 0, 0, .none),

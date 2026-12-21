@@ -35,8 +35,11 @@ struct MonitorContext {
     static func isG9Panel(vendor: UInt32, model: UInt32, nativeWidth: Int, nativeHeight: Int) -> Bool {
         guard vendor == 0x4C2D else { return false }   // "SAM"
         if (nativeWidth == 7680 && nativeHeight == 2160) || (nativeWidth == 5120 && nativeHeight == 1440) { return true }
-        return [0x7476, 0x747A, 0x73D0].contains(model)
+        return g9ProductIDs.contains(model)
     }
+
+    /// The product IDs that the 57" G9 was seen to report.
+    static let g9ProductIDs: Set<UInt32> = [0x7476, 0x747A, 0x73D0]
 
     /// macOS gives these values for the vendor of a display that it cannot read:
     /// 0, 'unkn', and 0xFFFFFFFF for a display that is not in its list.
@@ -138,9 +141,13 @@ final class DDCControl {
     /// G9, and the caller's check can rest on a saved monitor while another
     /// monitor is connected. A caller that cannot name the panel gets no
     /// monitor: a second Samsung monitor must not get the commands.
+    /// The 57" G9 changes its product ID with the connection and the mode, so a
+    /// saved ID can be an older ID of the same monitor. Those IDs count as one model.
     static func edidMatch(edidVendor: UInt32, edidModel: UInt32, vendor: UInt32, model: UInt32) -> EDIDMatch {
-        guard edidVendor == 0x4C2D else { return .none }
-        return edidVendor == vendor && edidModel == model ? .exact : .none
+        guard edidVendor == 0x4C2D, vendor == 0x4C2D else { return .none }
+        if edidModel == model { return .exact }
+        let ids = MonitorContext.g9ProductIDs
+        return ids.contains(edidModel) && ids.contains(model) ? .exact : .none
     }
 
     /// Read one VCP code. Call on `queue`. nil = no valid answer or unsupported.
