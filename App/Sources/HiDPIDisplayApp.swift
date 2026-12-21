@@ -753,6 +753,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kSavedMainDisplayFingerprintKey = "savedMainDisplayFingerprint"
     private var saveArrangementTimer: Timer?
     private var suppressArrangementSaveUntil: Date = .distantPast
+    /// True while an arrangement restore waits because another app holds a mode
+    /// of its own on the monitor. See restoreArrangementWhenPanelModeIsOurs().
+    private var arrangementRestorePending = false
 
     func suppressArrangementSaving(for seconds: TimeInterval = 4.0) {
         suppressArrangementSaveUntil = Date().addingTimeInterval(seconds)
@@ -1322,10 +1325,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if mirrorBroken && mirrorOk {
                     debugLog("Mirror reattached after dropout — suppressing save and scheduling arrangement restore in 2.0s")
                     suppressArrangementSaving(for: 4.0)
+                    arrangementRestorePending = true
                     let generation = setupGeneration
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                         guard let self = self, generation == self.setupGeneration else { return }
-                        _ = self.restoreDisplayArrangement()
+                        self.restoreArrangementWhenPanelModeIsOurs()
+                    }
+                } else if arrangementRestorePending {
+                    // A later display change while the restore waits: look again.
+                    let generation = setupGeneration
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                        guard let self = self, generation == self.setupGeneration else { return }
+                        self.restoreArrangementWhenPanelModeIsOurs()
                     }
                 } else {
                     scheduleSaveDisplayArrangement()
@@ -2224,6 +2235,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !force {
             guard !isSettingUp && !isRestarting else { return }
         }
+        // While a restore waits, the displays are in another app's temporary
+        // layout. That layout is not the arrangement of the user.
+        if arrangementRestorePending {
+            debugLog("Arrangement: save skipped, a restore waits until another app releases the monitor")
+            return
+        }
 
         let now = Date()
         guard now >= suppressArrangementSaveUntil else {
@@ -2311,7 +2328,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Restore the relative arrangement of secondary displays with anchorID at (0, 0).
     @discardableResult
+    /// Restore the arrangement after a mirror re-attach, but not while another
+    /// app holds a mode of its own on the monitor. A PowerPoint slide show with
+    /// a second display takes the monitor out of the mirror and sets it to
+    /// 1920x1080, for PowerPoint only. A display configuration from this app at
+    /// that time makes macOS keep that mode after PowerPoint releases it
+    /// (measured on a 57" G9: the monitor stayed at 1920x1080 after the show).
+    /// In a mirror that is ours, the monitor has the size of the virtual display.
+    func restoreArrangementWhenPanelModeIsOurs() {
+        guard arrangementRestorePending, isActive, currentVirtualID != 0 else { return }
+        if let panel = findExternalDisplay() {
+            let panelSize = CGDisplayBounds(panel).size
+            let virtualSize = CGDisplayBounds(currentVirtualID).size
+            if CGDisplayMirrorsDisplay(panel) != currentVirtualID || panelSize != virtualSize {
+                debugLog("Arrangement: the monitor is at \(Int(panelSize.width))x\(Int(panelSize.height)), the mirror is \(Int(virtualSize.width))x\(Int(virtualSize.height)); another app holds the monitor, restore waits")
+                return
+            }
+        }
+        _ = restoreDisplayArrangement()
+    }
+
     func restoreDisplayArrangement() -> Bool {
+        arrangementRestorePending = false
         let anchorID = currentVirtualID != 0 ? currentVirtualID : targetExternalDisplayID
         guard anchorID != 0 else {
             debugLog("Arrangement: no active anchor display, skipping restore")
