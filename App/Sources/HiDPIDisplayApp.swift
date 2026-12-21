@@ -1589,12 +1589,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         //    process to fully exit, pauses past the agent's ThrottleInterval, then
         //    reopens ONLY if nothing came back on its own — so it never spawns a
         //    duplicate alongside a launchd relaunch.
+        //
+        // The helper waits on this process by its ID. `pgrep` leaves out its own
+        // ancestors, and this process is one of them, so a `pgrep` wait ended at
+        // once. `open` then ran after 5 seconds, also against a process that was
+        // still in its teardown, and nothing came back (measured once: a teardown
+        // of 10 seconds across a sleep of the Mac). After this process ends, the
+        // helper belongs to launchd, and `pgrep` then sees a new instance.
         let bundlePath = Bundle.main.bundlePath
         let task = Process()
         task.launchPath = "/bin/sh"
-        // The bundle path is passed as $0, not spliced into the script, so a
-        // path containing shell syntax cannot change what the script does.
-        task.arguments = ["-c", "for i in $(seq 1 40); do /usr/bin/pgrep -x HiDPIDisplay >/dev/null || break; /bin/sleep 0.5; done; /bin/sleep 5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null || /usr/bin/open \"$0\"", bundlePath]
+        // The bundle path and the process ID are passed as $0 and $1, not spliced
+        // into the script, so a path with shell syntax cannot change the script.
+        task.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 120 ]; do /bin/sleep 0.5; i=$((i+1)); done; /bin/sleep 5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null || /usr/bin/open \"$0\"", bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
         task.launch()
 
         // Run the same teardown applicationWillTerminate would (exit() bypasses
