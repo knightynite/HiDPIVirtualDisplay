@@ -99,6 +99,16 @@ let pickCases: [(String, [(vendor: UInt32, model: UInt32)], UInt32, UInt32, Int?
     ("two cables, panel not named",
      [(samsung, 0x7476), (samsung, 0x73D0)], 0, 0, nil),
     ("no external EDID", [], samsung, 0x73D0, nil),
+    ("two EDIDs with the same ID: the first one",
+     [(samsung, 0x73D0), (samsung, 0x73D0)], samsung, 0x73D0, 0),
+    ("two other 57-inch G9 IDs and no same ID: the first one",
+     [(samsung, 0x7476), (samsung, 0x73D0)], samsung, 0x747A, 0),
+    ("an LG EDID with the model number of the G9, then the G9",
+     [(0x1E6D, 0x73D0), (samsung, 0x73D0)], samsung, 0x73D0, 1),
+    ("an LG EDID with the model number of the G9, alone",
+     [(0x1E6D, 0x73D0)], samsung, 0x73D0, nil),
+    ("the G9, asked for with the vendor of another make",
+     [(samsung, 0x73D0)], 0x1E6D, 0x73D0, nil),
 ]
 for (name, edids, vendor, model, expected) in pickCases {
     checks += 1
