@@ -63,18 +63,26 @@ final class Setup {
     let kAutoApplyOnConnectKey = "auto", kLastPresetKey = "preset"
     func scheduleDisconnectConfirmation() {}
     func repinIfDeepMirrorFormed() {}
-    @discardableResult func ensureMirrorIntact() -> Bool { false }
+    // The mirror check. Awake, the real one also ends the wait of a stream that ended asleep.
+    var mirrorIntact = false, mirrorChecks = 0
+    @discardableResult func ensureMirrorIntact() -> Bool {
+        mirrorChecks += 1
+        if streamFallbackPending && !screensAsleep { streamFallbackPending = false }
+        return mirrorIntact
+    }
     var online = true, rate = 120.0
     var size: CGSize? = CGSize(width: 7680, height: 2160)
     func nativePixelSize(_ id: UInt32) -> CGSize? { size }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { size }
     func getDisplayRefreshRate(_ id: UInt32) -> Double { rate }
     func displayIsOnline(_ id: UInt32) -> Bool { online }
-    func findExternalDisplay() -> UInt32? { 1 }
+    var external: UInt32? = 1
+    func findExternalDisplay() -> UInt32? { external }
     func findRealPhysicalMonitor(verbose: Bool) -> UInt32? { 1 }
     func connectedMonitorMatchesSavedPreset() -> Bool { true }
     func hasOrphanedVirtualDisplay() -> Bool { false }
-    func relaunchApp() { fatalError() }
+    var relaunchAllowed = false, relaunches = 0
+    func relaunchApp() { precondition(relaunchAllowed); relaunches += 1 }
     func saveCurrentPreset(_ name: String) {}
     func migratePresetName(_ name: String) -> String { name }
     func saveMonitorFingerprint(_ id: UInt32) {}
@@ -98,6 +106,8 @@ final class Setup {
     struct MonitorMenu { func logSnapshot(_ log: (String) -> Void) {} }
     let monitorMenu = MonitorMenu()
     var stream = false, streamStarts = false, streamActive = false
+    var screensAsleep = false, streamFallbackPending = false
+    var streamSavedPanelMode: Int?
     func streamWanted() -> Bool { stream }
     func beginStream(virtualID: UInt32, externalID: UInt32, rate: Double, generation: Int,
                      completion: @escaping (Bool) -> Void) {
@@ -108,7 +118,7 @@ final class Setup {
     }
     func stopStream(restorePanel: Bool) { streamActive = false }
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'
@@ -176,6 +186,49 @@ for wake in [true, false] {
             failures += 1
             print("FAIL \(wake ? "wake" : "menu") \(change): pin=\(String(describing: manager.pinned)) retry=\(app.wasDisconnected)")
         }
+    }
+}
+// A stream that ends while the screens are asleep. A display that is asleep takes no
+// mirror, so the app waits for the wake. Cases: the mirror starts after the wake, it does
+// not start, the monitor shows up late, and a stream that ends with the screens awake.
+for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor late", "awake"] {
+    checks += 1
+    DispatchQueue.pending = []
+    let manager = VirtualDisplayManager.shared()
+    manager.pinned = nil
+    let app = Setup()
+    app.isActive = true
+    app.currentVirtualID = 42
+    app.streamActive = true
+    app.screensAsleep = change != "awake"
+    app.handleStreamStopped("test")
+    var ok: Bool
+    if change == "awake" {
+        // The mirror goes back at once, as before.
+        ok = manager.pinned == 120 && !app.streamFallbackPending && app.mirrorChecks == 0
+    } else {
+        ok = manager.pinned == nil && app.streamFallbackPending && !app.streamActive
+        // A display change and a wake timer that fire during the sleep do nothing.
+        app.handleDisplayConfigurationChange()
+        app.finishStreamFallback(attempt: 1)
+        ok = ok && app.mirrorChecks == 0 && manager.pinned == nil && DispatchQueue.pending.isEmpty
+        app.screensAsleep = false
+        app.mirrorIntact = change != "asleep, no mirror after the wake"
+        app.relaunchAllowed = !app.mirrorIntact
+        if change == "asleep, monitor late" {
+            app.external = nil
+            app.finishStreamFallback(attempt: 1)
+            ok = ok && app.mirrorChecks == 0 && DispatchQueue.pending.count == 1
+            app.external = 1
+            DispatchQueue.advance()
+        } else {
+            app.finishStreamFallback(attempt: 1)
+        }
+        ok = ok && app.mirrorChecks == 1 && app.relaunches == (app.mirrorIntact ? 0 : 1) && !app.streamFallbackPending
+    }
+    if !ok {
+        failures += 1
+        print("FAIL stream ended \(change): checks=\(app.mirrorChecks) pin=\(String(describing: manager.pinned)) restarts=\(app.relaunches)")
     }
 }
 print("\(failures) failures in \(checks) mirror transition checks")

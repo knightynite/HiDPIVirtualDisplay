@@ -735,6 +735,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kStreamBetaKey = "streamInsteadOfMirrorBeta"  // Experimental: show the virtual display with a screen stream, no mirror
     /// True while the stream, not a mirror, puts the virtual display on the panel.
     private var streamActive = false
+    /// The stream ended while the screens were asleep, and the mirror waits for
+    /// the wake. A display that is asleep takes no mirror: on a 57" G9 the
+    /// attempt came back after about 20 seconds, and it failed in 5 of 9 sleeps.
+    private var streamFallbackPending = false
     /// The panel's own mode from before the stream changed it.
     private var streamSavedPanelMode: CGDisplayMode?
     /// The panel that mode belongs to. The setup target is not known yet when a first setup fails.
@@ -932,6 +936,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             debugLog(">>> Screens did wake")
             self?.screensAsleep = false
+            // A stream that ended during the sleep left the monitor without the
+            // mirror. The monitor needs some seconds to show up again.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                self?.finishStreamFallback(attempt: 1)
+            }
             // The panel takes a few seconds to re-enumerate; the display-change
             // notification then repairs the mirror if it broke. The periodic
             // check is the backstop if no notification arrives.
@@ -1120,6 +1129,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard isActive, currentVirtualID != 0, displayIsOnline(currentVirtualID),
               let physical = findExternalDisplay() else {
             return false
+        }
+        if streamFallbackPending {
+            if screensAsleep { return false }
+            // Awake again: this call puts the mirror back in place of the stream.
+            streamFallbackPending = false
+            streamSavedPanelMode = nil
         }
         ensureVirtualDisplayMode()
         if streamActive {
@@ -1312,6 +1327,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             } else {
                 debugLog("Physical monitor still connected: \(realMonitor!)")
+                if streamFallbackPending && screensAsleep {
+                    debugLog("Stream ended and the screens are asleep, the mirror waits for the wake")
+                    return
+                }
                 let physical = findExternalDisplay()
                 // The stream has no mirror. There, only a stream that ended and
                 // gave way to the mirror counts as a re-attach.
@@ -3336,6 +3355,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         streamSavedPanelMode = nil
+        streamFallbackPending = false
         if streamActive { debugLog("Stream: stopped") }
         streamActive = false
     }
@@ -3343,8 +3363,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The stream ended by itself. Without it the panel shows an empty desktop
     /// and every window is on a display nobody can see, so put the mirror back.
     func handleStreamStopped(_ reason: String) {
-        debugLog("Stream: ended (\(reason)), putting the mirror back")
         streamActive = false
+        if screensAsleep {
+            // The stream ends when the displays sleep. A mirror attempt now can
+            // fail, and the restart that follows then runs with the Mac asleep.
+            debugLog("Stream: ended (\(reason)) with the screens asleep, the mirror waits for the wake")
+            streamFallbackPending = true
+            return
+        }
+        debugLog("Stream: ended (\(reason)), putting the mirror back")
         guard isActive, currentVirtualID != 0, displayIsOnline(currentVirtualID),
               let physical = findExternalDisplay() else {
             streamSavedPanelMode = nil
@@ -3362,6 +3389,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // No stream and no mirror: every window is on a display nobody can see.
         // Start again from a clean state; the restore applies the preset again.
+        debugLog("Stream: the mirror did not start, restarting to recover")
+        isRestarting = true
+        relaunchApp()
+    }
+
+    /// After a wake, put the mirror back for a stream that ended during the
+    /// sleep. After a sleep of the Mac the wake assessment does this through
+    /// `ensureMirrorIntact`, and this function then finds nothing to do.
+    func finishStreamFallback(attempt: Int) {
+        guard streamFallbackPending, !screensAsleep else { return }
+        if isRestarting || !isActive || currentVirtualID == 0 {
+            streamFallbackPending = false
+            return
+        }
+        if isSettingUp || findExternalDisplay() == nil {
+            // The wake assessment has the mirror while it runs, and the monitor
+            // can take some seconds to show up. After the last look, the next
+            // display change puts the mirror back.
+            if attempt < 8 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    self?.finishStreamFallback(attempt: attempt + 1)
+                }
+            } else {
+                debugLog("Stream: no monitor \(attempt * 2) s after the wake, the next display change puts the mirror back")
+            }
+            return
+        }
+        debugLog("Stream: the screens are awake, putting the mirror back")
+        if ensureMirrorIntact() {
+            rebuildMenu()
+            return
+        }
+        streamFallbackPending = false
         debugLog("Stream: the mirror did not start, restarting to recover")
         isRestarting = true
         relaunchApp()
