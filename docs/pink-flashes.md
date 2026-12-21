@@ -1,6 +1,6 @@
 # Pink flashes with G9 Helper: what to expect
 
-This page tells you what the pink flashes are, when they occur, and which settings stop them. I measured everything here with a camera pointed at a Samsung Odyssey Neo G9 57" (7680x2160, 120 Hz). The tests ran on November 22, 2026 with G9 Helper 1.2.7.
+This page tells you what the pink flashes are, when they occur, and which settings stop them. I measured the flashes with a camera pointed at a Samsung Odyssey Neo G9 57" (7680x2160, 120 Hz). Most tests ran on November 22, 2026 with G9 Helper 1.2.7. The stream section at the end has later tests.
 
 ## Short version
 
@@ -126,7 +126,7 @@ What I measured on a base M6 Mac mini, with the same camera position for both:
 
 The small marks that remain with the stream are at the edge of a moving test window. They are in the mirror run too.
 
-I ran the same camera test on an M4 Max with the 1.3.0 code on December 21, 2026. The mirror and the stream had three runs each. No run showed a flash, so that session does not compare the flashes. It does show the cost of the stream on that Mac. An animated test page was on the screen in each run:
+I ran the same camera test on an M4 Max with the 1.3.0 code on December 21, 2026. The mirror and the stream had three runs each. No run showed a flash, so that session does not compare the flashes. It does show the cost of the stream on that Mac. An animated test page was on the screen in each run. Each column has two runs at 4389x1234 and one run at 5120x1440, and the delay is from the 5120x1440 preset:
 
 | | Mirror | Stream |
 |---|---|---|
@@ -138,9 +138,9 @@ I ran the same camera test on an M4 Max with the 1.3.0 code on December 21, 2026
 
 The costs are real:
 
-- **GPU time.** In an earlier test on the same Mac, a stream used 87 to 90% of the GPU while a page moved. The mirror used 15%.
+- **GPU time.** In an earlier test on the base M6 Mac mini, a stream used 87 to 90% of the GPU while a page moved. The mirror used 15%.
 - **Updates.** About 80 to 108 each second in place of 120.
-- **Heavy GPU load on an M4 Max.** The delay went to more than 200 ms with the GPU at 100%. Do not use it for games.
+- **Heavy GPU load on an M4 Max.** With a prototype of the stream, the delay went to more than 200 ms with the GPU at 100%. I did not repeat that test with the setting in the app. Do not use it for games.
 - **Permission.** macOS asks for Screen Recording and shows its recording indicator.
 
 If the permission is missing, or the stream cannot start, or it stops, the app uses the mirror. The stream stops when the displays sleep. After the wake, the app either stays on the mirror or starts itself again with the stream. The stream also stops when another app sets the mode of the monitor, which a PowerPoint slide show does. When the app is on the mirror, apply the preset again to start the stream again.
