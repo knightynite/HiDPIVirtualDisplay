@@ -35,6 +35,24 @@ struct MonitorContext {
         if (nativeWidth == 7680 && nativeHeight == 2160) || (nativeWidth == 5120 && nativeHeight == 1440) { return true }
         return [0x7476, 0x747A, 0x73D0].contains(model)
     }
+
+    /// macOS gives these values for the vendor of a display that it cannot read:
+    /// 0, 'unkn', and 0xFFFFFFFF for a display that is not in its list.
+    static func vendorIsUnreadable(_ vendor: UInt32) -> Bool {
+        vendor == 0 || vendor == 0x756E6B6E || vendor == 0xFFFFFFFF
+    }
+
+    /// The vendor and model for the G9 check. A mirrored panel can be offline,
+    /// and its vendor is then not readable. The preset was applied to the saved
+    /// monitor, so that one counts then. A monitor of another make that reads
+    /// correctly never passes on the saved identity.
+    static func gateIdentity(liveVendor: UInt32, liveModel: UInt32, mirrored: Bool,
+                             savedVendor: UInt32?, savedModel: UInt32?) -> (vendor: UInt32, model: UInt32) {
+        if mirrored, vendorIsUnreadable(liveVendor), let vendor = savedVendor, let model = savedModel {
+            return (vendor, model)
+        }
+        return (liveVendor, liveModel)
+    }
 }
 
 // MARK: - DDC/CI
@@ -76,8 +94,11 @@ final class DDCControl {
         writeFn = sym("IOAVServiceWriteI2C", I2CFn.self)
     }
 
+    /// The EDID vendor and model of the monitor that `open` connected to.
+    private(set) var openedEDID: (vendor: UInt32, model: UInt32)?
+
     /// Find the external AV service whose EDID matches the panel. Call on `queue`.
-    /// vendor/model of 0 accepts the first external service with a valid EDID.
+    /// Only a Samsung EDID is accepted. vendor/model of 0 accepts the first one.
     @discardableResult
     func open(vendor: UInt32, model: UInt32) -> Bool {
         service = nil
@@ -88,6 +109,8 @@ final class DDCControl {
         }
         defer { IOObjectRelease(iterator) }
         var fallback: CFTypeRef?
+        var fallbackEDID: (vendor: UInt32, model: UInt32)?
+        openedEDID = nil
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
             let location = IORegistryEntryCreateCFProperty(entry, "Location" as CFString, kCFAllocatorDefault, 0)?
@@ -98,18 +121,37 @@ final class DDCControl {
                   Array(edid[0..<8]) == [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] else { continue }
             let edidVendor = (UInt32(edid[8]) << 8) | UInt32(edid[9])
             let edidModel = UInt32(edid[10]) | (UInt32(edid[11]) << 8)
-            if vendor != 0 && edidVendor == vendor && edidModel == model {
+            switch DDCControl.edidMatch(edidVendor: edidVendor, edidModel: edidModel, vendor: vendor, model: model) {
+            case .exact:
                 service = av
+                openedEDID = (edidVendor, edidModel)
                 return true
+            case .fallback:
+                if fallback == nil { fallback = av; fallbackEDID = (edidVendor, edidModel) }
+            case .none:
+                continue
             }
-            if fallback == nil { fallback = av }
         }
         // No exact match: only fall back when the caller could not name the panel.
         if vendor == 0, let av = fallback {
             service = av
+            openedEDID = fallbackEDID
             return true
         }
         return false
+    }
+
+    enum EDIDMatch { case exact, fallback, none }
+
+    /// May the monitor with this EDID get DDC/CI commands? Only a Samsung EDID
+    /// can: the controls are for a G9, and the caller's check can rest on a
+    /// saved monitor while another monitor is connected. With a vendor, the
+    /// EDID must be that vendor and model. With vendor 0 the caller could not
+    /// name the panel, and the first Samsung EDID is the fallback.
+    static func edidMatch(edidVendor: UInt32, edidModel: UInt32, vendor: UInt32, model: UInt32) -> EDIDMatch {
+        guard edidVendor == 0x4C2D else { return .none }
+        if vendor != 0 { return edidVendor == vendor && edidModel == model ? .exact : .none }
+        return .fallback
     }
 
     /// Read one VCP code. Call on `queue`. nil = no valid answer or unsupported.
@@ -539,6 +581,9 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
                     return "\(control.title.lowercased()) \(value.current)/\(value.maximum)"
                 }
                 if !parts.isEmpty { ddc = "DDC/CI: " + parts.joined(separator: ", ") }
+                if let edid = DDCControl.shared.openedEDID {
+                    ddc += String(format: " (EDID %04X:%04X)", edid.vendor, edid.model)
+                }
             }
             let lines = Self.infoLines(context: context, link: LinkInfo.read(model: context.model),
                                        risk: ArtifactRisk.estimate(context, baseChip: ArtifactRisk.isBaseChip()),

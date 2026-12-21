@@ -29,7 +29,51 @@ for (name, vendor, model, width, height, expected) in cases {
         print("FAIL \(name): isG9 \(got), expected \(expected)")
     }
 }
-print("\(failures) failures in \(cases.count) monitor gate checks")
+var checks = cases.count
+
+// A preset is on a saved G9 (the mirror), and the size that the app keeps for it
+// is 7680x2160. The check uses the saved identity only when macOS cannot read the
+// vendor of the panel. A monitor of another make that reads correctly must fail.
+let saved: (UInt32?, UInt32?) = (0x4C2D, 0x7476)
+let gateCases: [(String, UInt32, UInt32, Bool, UInt32?, UInt32?, Bool)] = [
+    ("mirrored G9 reads correctly", 0x4C2D, 0x7476, true, saved.0, saved.1, true),
+    ("mirrored G9 is offline, vendor 0", 0, 0, true, saved.0, saved.1, true),
+    ("mirrored G9 is offline, vendor unknown", 0x756E6B6E, 0, true, saved.0, saved.1, true),
+    ("mirrored G9 is not in the list", 0xFFFFFFFF, 0xFFFFFFFF, true, saved.0, saved.1, true),
+    ("the mirror is on an LG monitor, saved G9", 0x1E6D, 0x5BEF, true, saved.0, saved.1, false),
+    ("the mirror is on a Dell monitor, saved G9", 0x10AC, 0x4000, true, saved.0, saved.1, false),
+    ("unreadable vendor, nothing saved", 0, 0, true, nil, nil, false),
+    ("unreadable vendor, no mirror, saved G9", 0, 0, false, saved.0, saved.1, false),
+]
+for (name, vendor, model, mirrored, savedVendor, savedModel, expected) in gateCases {
+    checks += 1
+    let gate = MonitorContext.gateIdentity(liveVendor: vendor, liveModel: model, mirrored: mirrored,
+                                           savedVendor: savedVendor, savedModel: savedModel)
+    let got = MonitorContext.isG9Panel(vendor: gate.vendor, model: gate.model, nativeWidth: 7680, nativeHeight: 2160)
+    if got != expected {
+        failures += 1
+        print("FAIL \(name): isG9 \(got), expected \(expected)")
+    }
+}
+
+// Which EDID the DDC connection accepts: (EDID vendor, EDID model, asked vendor, asked model).
+let edidCases: [(String, UInt32, UInt32, UInt32, UInt32, DDCControl.EDIDMatch)] = [
+    ("the G9 that was asked for", 0x4C2D, 0x73D0, 0x4C2D, 0x73D0, .exact),
+    ("a G9 with another product ID", 0x4C2D, 0x7476, 0x4C2D, 0x73D0, .none),
+    ("an LG monitor that was asked for", 0x1E6D, 0x5BEF, 0x1E6D, 0x5BEF, .none),
+    ("an LG monitor, panel not named", 0x1E6D, 0x5BEF, 0, 0, .none),
+    ("a Samsung monitor, panel not named", 0x4C2D, 0x73D0, 0, 0, .fallback),
+    ("a Samsung monitor, vendor not in the list", 0x4C2D, 0x73D0, 0xFFFFFFFF, 0xFFFFFFFF, .none),
+]
+for (name, edidVendor, edidModel, vendor, model, expected) in edidCases {
+    checks += 1
+    let got = DDCControl.edidMatch(edidVendor: edidVendor, edidModel: edidModel, vendor: vendor, model: model)
+    if got != expected {
+        failures += 1
+        print("FAIL \(name): \(got), expected \(expected)")
+    }
+}
+print("\(failures) failures in \(checks) monitor gate checks")
 exit(failures == 0 ? 0 : 1)
 SWIFT
 

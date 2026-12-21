@@ -2138,12 +2138,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         context.nativeHeight = height
         // A mirrored panel can be offline, and its vendor is then not readable.
         // The preset was applied to the saved monitor, so that one counts.
-        var gateVendor = context.vendor, gateModel = context.model
-        if mirrored, gateVendor != 0x4C2D, UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil {
-            gateVendor = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey))
-            gateModel = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorModelKey))
+        var savedVendor: UInt32?, savedModel: UInt32?
+        if UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil {
+            savedVendor = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey))
+            savedModel = UInt32(truncatingIfNeeded: UserDefaults.standard.integer(forKey: kBoundMonitorModelKey))
         }
-        context.isG9 = MonitorContext.isG9Panel(vendor: gateVendor, model: gateModel, nativeWidth: width, nativeHeight: height)
+        let gate = MonitorContext.gateIdentity(liveVendor: context.vendor, liveModel: context.model, mirrored: mirrored,
+                                               savedVendor: savedVendor, savedModel: savedModel)
+        context.isG9 = MonitorContext.isG9Panel(vendor: gate.vendor, model: gate.model, nativeWidth: width, nativeHeight: height)
 
         if context.hiDPIActive, let mode = CGDisplayCopyDisplayMode(currentVirtualID) {
             context.virtualWidth = mode.pixelWidth
