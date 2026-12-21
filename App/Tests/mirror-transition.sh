@@ -108,7 +108,7 @@ final class Setup {
     struct MonitorMenu { func logSnapshot(_ log: (String) -> Void) {} }
     let monitorMenu = MonitorMenu()
     var stream = false, streamStarts = false, streamActive = false
-    var screensAsleep = false, streamFallbackPending = false
+    var screensAsleep = false, streamFallbackPending = false, streamFallbackLookScheduled = false
     var streamSavedPanelMode: Int?
     func streamWanted() -> Bool { stream }
     func beginStream(virtualID: UInt32, externalID: UInt32, rate: Double, generation: Int,
@@ -120,7 +120,7 @@ final class Setup {
     }
     func stopStream(restorePanel: Bool) { streamActive = false }
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'
@@ -230,10 +230,22 @@ for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor la
             // The display change comes before the timer from the screen wake.
             mirrorSource = 0
             app.handleDisplayConfigurationChange()
-            ok = ok && app.relaunches == (app.mirrorIntact ? 0 : 1) && !app.streamFallbackPending
-                && app.mirrorChecks == (app.mirrorIntact ? 1 : 2)
+            if app.mirrorIntact {
+                // The mirror is back: no look waits. The one timer is the arrangement restore
+                // that follows a mirror that the handler put back.
+                ok = ok && app.relaunches == 0 && !app.streamFallbackPending && app.mirrorChecks == 1
+                    && DispatchQueue.pending.count == 1 && app.arrangementRestorePending
+            } else {
+                // No restart at once. One look waits, and a second display change adds none.
+                ok = ok && app.relaunches == 0 && app.streamFallbackPending && app.mirrorChecks == 1
+                    && DispatchQueue.pending.count == 1
+                app.handleDisplayConfigurationChange()
+                ok = ok && app.relaunches == 0 && app.mirrorChecks == 2 && DispatchQueue.pending.count == 1
+                DispatchQueue.advance()   // the look: the mirror still does not start, so the app restarts
+                ok = ok && app.mirrorChecks == 3 && app.relaunches == 1 && !app.streamFallbackPending
+            }
             app.mirrorChecks = 1
-            app.finishStreamFallback(attempt: 1)   // the timer finds nothing to do
+            app.finishStreamFallback(attempt: 1)   // a later timer finds nothing to do
         } else if change == "asleep, monitor late" {
             app.external = nil
             app.finishStreamFallback(attempt: 1)
@@ -252,7 +264,7 @@ for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor la
 }
 // The timer from the screen wake: with nothing to do it does nothing, it waits for a
 // setup that runs, and it gives up without a restart when no monitor shows up.
-for change in ["nothing waits", "a setup runs", "no monitor shows up"] {
+for change in ["nothing waits", "a setup runs", "no monitor shows up", "the virtual display is late", "the virtual display is gone"] {
     checks += 1
     DispatchQueue.pending = []
     let app = Setup()
@@ -274,6 +286,23 @@ for change in ["nothing waits", "a setup runs", "no monitor shows up"] {
         app.isSettingUp = false
         DispatchQueue.advance()
         ok = ok && app.mirrorChecks == 1 && !app.streamFallbackPending && app.relaunches == 0
+    case "the virtual display is late":
+        app.streamFallbackPending = true
+        app.mirrorIntact = true
+        app.online = false
+        app.finishStreamFallback(attempt: 1)
+        ok = app.mirrorChecks == 0 && app.relaunches == 0 && DispatchQueue.pending.count == 1
+        app.online = true
+        DispatchQueue.advance()
+        ok = ok && app.mirrorChecks == 1 && app.relaunches == 0 && !app.streamFallbackPending
+    case "the virtual display is gone":
+        // After the last look the app tries, and a failure restarts it.
+        app.streamFallbackPending = true
+        app.online = false
+        app.finishStreamFallback(attempt: 1)
+        var rounds = 0
+        while !DispatchQueue.pending.isEmpty && rounds < 20 { DispatchQueue.advance(); rounds += 1 }
+        ok = rounds == 7 && app.mirrorChecks == 1 && app.relaunches == 1 && !app.streamFallbackPending
     default:
         app.streamFallbackPending = true
         app.external = nil
