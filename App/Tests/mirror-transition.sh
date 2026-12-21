@@ -86,6 +86,8 @@ final class Setup {
     func saveCurrentDisplayArrangement(force: Bool = false) {}
     func scheduleSaveDisplayArrangement() {}
     @discardableResult func restoreDisplayArrangement() -> Bool { false }
+    var arrangementRestorePending = false
+    func restoreArrangementWhenPanelModeIsOurs() { arrangementRestorePending = false }
     // Panel modes, the virtual display mode check and the stream option.
     var virtualDisplayConfig: PresetConfig?
     var virtualModeFixTimes: [Date] = []
