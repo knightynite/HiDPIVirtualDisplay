@@ -2316,10 +2316,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             mainFingerprint = displayFingerprint(currentMainID)
         }
-        var mainDict = UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String] ?? [:]
-        mainDict[anchorSizeKey] = mainFingerprint
-        UserDefaults.standard.set(mainDict, forKey: kSavedMainDisplayFingerprintKey)
-
         var allLayouts = UserDefaults.standard.dictionary(forKey: kSavedDisplayArrangementsKey) as? [String: [String: [String: Int]]] ?? [:]
         var sizeDict = allLayouts[anchorSizeKey] ?? [:]
         var savedCount = 0
@@ -2351,6 +2347,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if savedCount > 0 {
+            // The main display belongs to the arrangement. With no second display
+            // there is nothing to save, and the main display is then the anchor.
+            // A save at that time (the lid is closed, a display is not listed yet)
+            // must not replace the main display that the user chose.
+            var mainDict = UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String] ?? [:]
+            mainDict[anchorSizeKey] = mainFingerprint
+            UserDefaults.standard.set(mainDict, forKey: kSavedMainDisplayFingerprintKey)
             allLayouts[anchorSizeKey] = sizeDict
             UserDefaults.standard.set(allLayouts, forKey: kSavedDisplayArrangementsKey)
             debugLog("Arrangement: saved \(savedCount) secondary monitor position(s) for anchor \(anchorSizeKey), main=\(mainFingerprint)")
