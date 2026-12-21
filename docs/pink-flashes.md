@@ -133,7 +133,7 @@ The costs are real:
 - **Heavy GPU load on an M4 Max.** The delay went to more than 200 ms with the GPU at 100%. Do not use it for games.
 - **Permission.** macOS asks for Screen Recording and shows its recording indicator.
 
-If the permission is missing, or the stream cannot start, or it stops, the app uses the mirror.
+If the permission is missing, or the stream cannot start, or it stops, the app uses the mirror. The stream stops when the displays sleep. It also stops when another app sets the mode of the monitor, which a PowerPoint slide show does. Apply the preset again to start the stream again.
 
 I did not test HDR or protected video with the stream. I tested it on one Mac.
 
