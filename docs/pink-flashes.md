@@ -126,6 +126,16 @@ What I measured on a base M6 Mac mini, with the same camera position for both:
 
 The small marks that remain with the stream are at the edge of a moving test window. They are in the mirror run too.
 
+I ran the same camera test on an M4 Max with the 1.3.0 code on December 21, 2026. The mirror and the stream had three runs each. No run showed a flash, so that session does not compare the flashes. It does show the cost of the stream on that Mac. An animated test page was on the screen in each run:
+
+| | Mirror | Stream |
+|---|---|---|
+| Updates each second, test page | 120 | 84 to 88 |
+| Updates each second, test page and a moving window | 120 | 105 to 107 |
+| GPU busy, test page | 18 to 22% | 72 to 74% |
+| GPU busy, test page and a moving window | 19 to 23% | 75 to 80% |
+| Delay from app to panel, one run each | Baseline | 1 to 9 ms more |
+
 The costs are real:
 
 - **GPU time.** In an earlier test on the same Mac, a stream used 87 to 90% of the GPU while a page moved. The mirror used 15%.
@@ -135,7 +145,7 @@ The costs are real:
 
 If the permission is missing, or the stream cannot start, or it stops, the app uses the mirror. The stream stops when the displays sleep. After the wake, the app either stays on the mirror or starts itself again with the stream. The stream also stops when another app sets the mode of the monitor, which a PowerPoint slide show does. When the app is on the mirror, apply the preset again to start the stream again.
 
-I did not test HDR or protected video with the stream. I tested it on one Mac.
+I did not test HDR or protected video with the stream. The flash numbers come from one Mac.
 
 I plan to send these measurements to Apple.
 
