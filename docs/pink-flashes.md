@@ -82,7 +82,7 @@ Choose the row that fits how you work. All of these are in the G9 Helper menu.
 | You want | Use | Cost |
 |----------|-----|------|
 | No flashes, large sharp text | **3840x1080 (2.0x)** | Less desktop space |
-| No flashes, 5120x1440 of space | **5120x1440 at 1x** | Text is not HiDPI. The monitor scales the picture, so it looks softer |
+| No flashes, 5120x1440 of space | **5120x1440 at 1x** | Text is not HiDPI. The Mac scales the picture to the panel, so it looks softer |
 | 5120x1440 HiDPI, far fewer flashes | A fractional preset with **Settings > Refresh Rate > 60 Hz** | 60 Hz. A base M5 still showed a few thin lines |
 | 5120x1440 HiDPI at 120 Hz | A fractional preset at 120 Hz | Flashes when Spotlight opens, more often with a busy GPU |
 | 5120x1440 HiDPI without the mirror | A fractional preset with **Settings > Stream in Place of Mirror (Experimental)** | Much more GPU time, fewer than 120 updates each second, Screen Recording permission. See below |
@@ -103,7 +103,7 @@ I did not test these settings: Reduce Transparency, Reduce Motion, HDR off, a di
 - **The 2.0x preset did not hold on the base M5 and the base M6 I tested (1.2.7 and earlier).** The app reported success. A second later the desktop was at 7680x2160 with very small text. Version 1.3.0 sets the monitor to its own 3840x1080 HiDPI mode for this preset, which needs no mirror. I tested that change on both Macs, and the mode held. This also applies to the 2.0x presets of the other supported monitors. The separate command-line tool still mirrors this preset.
 - **The 2.0x preset as a mirror was not free of flashes.** On the M4 Max, where the mirror did hold, I counted 8 flashes with GPU load. The monitor's own mode replaces it for that reason too.
 - **A busy GPU slows the mirror on the M4 Max.** With the GPU at 100% the 5120x1440 preset delivered about 20 new frames each second in place of 120. The base M5 and base M6 delivered 60 to 105 in the same test. The monitor's own modes stayed above 99.
-- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this in 1.3.0 (issue #20).
+- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this in 1.3.0 (issue #20). The contributor tested the fix on a base M4 with 1.2.7. I did not test 1.3.0 with Adaptive Sync off.
 - **Variable refresh is not available with a preset.** The app drives the panel at a fixed rate while a virtual display is active.
 
 ## Why the app cannot fix the flashes at 120 Hz
@@ -156,6 +156,6 @@ Open an issue and include:
 - Your Mac model and chip, and the macOS version.
 - The preset and the refresh rate.
 - What was on the screen when the flash occurred.
-- The line that starts with `Monitor:` from `/tmp/g9helper.log`.
+- The line with `Monitor:` from `/tmp/g9helper.log`.
 
 A phone video of the monitor helps. A screen recording does not show the flashes.

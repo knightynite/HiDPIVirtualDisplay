@@ -1,5 +1,10 @@
 #!/bin/bash
 # Create a DMG for distribution
+#
+# A release needs the Developer ID identity and a working notarytool profile.
+# The script stops before the build when one of them is missing. For a test DMG
+# that stays on this Mac:
+#   G9_LOCAL_DMG=1 ./create-dmg.sh
 
 set -e
 
@@ -8,6 +13,42 @@ DMG_NAME="G9.Helper"
 BUILD_DIR="build"
 DMG_DIR="${BUILD_DIR}/dmg"
 VERSION="1.3.0"
+
+# The README, the site and the Homebrew cask link to this file name.
+DMG_FILE="${BUILD_DIR}/${DMG_NAME}-v${VERSION}.dmg"
+
+SIGN_IDENTITY="${G9_SIGN_IDENTITY:-Developer ID Application: al najafi (D76ZAFG74A)}"
+NOTARY_PROFILE="${G9_NOTARY_PROFILE:-g9-notary}"
+
+HAVE_IDENTITY=0
+if security find-identity -v -p codesigning | grep -q "${SIGN_IDENTITY}"; then
+    HAVE_IDENTITY=1
+fi
+
+HAVE_NOTARY=0
+if [ "${G9_LOCAL_DMG:-0}" = "1" ]; then
+    DMG_FILE="${BUILD_DIR}/${DMG_NAME}-v${VERSION}-local.dmg"
+    echo "Test DMG for this Mac only. Do not publish it."
+elif [ "${HAVE_IDENTITY}" = "0" ]; then
+    echo "Stopped: no Developer ID identity '${SIGN_IDENTITY}' in the keychain." >&2
+    echo "For a test DMG on this Mac only: G9_LOCAL_DMG=1 ./create-dmg.sh" >&2
+    exit 1
+elif NOTARY_OUTPUT=$(xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" 2>&1); then
+    HAVE_NOTARY=1
+else
+    echo "Stopped: the notarytool profile '${NOTARY_PROFILE}' does not work:" >&2
+    echo "${NOTARY_OUTPUT}" >&2
+    echo "For a test DMG on this Mac only: G9_LOCAL_DMG=1 ./create-dmg.sh" >&2
+    exit 1
+fi
+
+# The DMG is made in a work folder and gets its place in the build folder only
+# after every step passed. If the script stops, no DMG has the release name.
+WORK_DIR="${BUILD_DIR}/unfinished"
+WORK_DMG="${WORK_DIR}/$(basename "${DMG_FILE}")"
+rm -rf "${WORK_DIR}"
+rm -f "${DMG_FILE}"
+mkdir -p "${WORK_DIR}"
 
 echo "Creating DMG..."
 
@@ -22,11 +63,7 @@ echo "Creating DMG..."
 # once with:
 #   xcrun notarytool store-credentials g9-notary \
 #       --apple-id <apple-id> --team-id D76ZAFG74A --password <app-specific-password>
-# Skips cleanly (leaving a signed-but-unnotarized build) when the profile is absent.
-NOTARY_PROFILE="${G9_NOTARY_PROFILE:-g9-notary}"
-HAVE_NOTARY=0
-if xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null 2>&1; then
-    HAVE_NOTARY=1
+if [ "${HAVE_NOTARY}" = "1" ]; then
     APP_ZIP="${BUILD_DIR}/${DMG_NAME}-app.zip"
     echo "Notarizing the app bundle (profile: ${NOTARY_PROFILE})..."
     rm -f "${APP_ZIP}"
@@ -38,8 +75,6 @@ if xcrun notarytool history --keychain-profile "${NOTARY_PROFILE}" >/dev/null 2>
     xcrun stapler staple "${BUILD_DIR}/${APP_NAME}.app"
     xcrun stapler validate "${BUILD_DIR}/${APP_NAME}.app"
     echo "App notarized and stapled."
-else
-    echo "No notarytool profile '${NOTARY_PROFILE}' found — skipping notarization."
 fi
 
 # Create DMG directory
@@ -86,41 +121,40 @@ Created with love by AL in Dallas
 EOF
 
 # Create the DMG
-rm -f "${BUILD_DIR}/${DMG_NAME}.dmg"
 hdiutil create -volname "${APP_NAME}" \
     -srcfolder "${DMG_DIR}" \
     -ov -format UDZO \
-    "${BUILD_DIR}/${DMG_NAME}.dmg"
+    "${WORK_DMG}"
 
 # Clean up
 rm -rf "${DMG_DIR}"
 
-DMG_FILE="${BUILD_DIR}/${DMG_NAME}.dmg"
-echo "DMG created: ${DMG_FILE}"
-
 # Sign the DMG itself. The in-app updater verifies this signature against the
 # release Team ID before it opens a downloaded DMG, and refuses unsigned ones.
-SIGN_IDENTITY="${G9_SIGN_IDENTITY:-Developer ID Application: al najafi (D76ZAFG74A)}"
-if security find-identity -v -p codesigning | grep -q "${SIGN_IDENTITY}"; then
+if [ "${HAVE_IDENTITY}" = "1" ]; then
     echo "Signing the DMG with: ${SIGN_IDENTITY}"
-    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_FILE}"
-    codesign --verify --strict --verbose=2 "${DMG_FILE}"
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${WORK_DMG}"
+    codesign --verify --strict --verbose=2 "${WORK_DMG}"
 else
-    echo "Developer ID identity not found — the DMG stays unsigned and the in-app updater will reject it."
+    echo "The DMG is NOT signed."
 fi
 
 # Notarize and staple the DMG as well, so the disk image itself opens without a
 # prompt. The app inside already carries its own ticket from the step above.
 if [ "${HAVE_NOTARY}" = "1" ]; then
     echo "Submitting the DMG for notarization..."
-    xcrun notarytool submit "${DMG_FILE}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    xcrun notarytool submit "${WORK_DMG}" --keychain-profile "${NOTARY_PROFILE}" --wait
     echo "Stapling notarization ticket..."
-    xcrun stapler staple "${DMG_FILE}"
-    xcrun stapler validate "${DMG_FILE}"
+    xcrun stapler staple "${WORK_DMG}"
+    xcrun stapler validate "${WORK_DMG}"
     echo "DMG notarized and stapled."
 else
-    echo "The DMG is Developer ID signed but NOT notarized (Gatekeeper will still prompt)."
+    echo "The DMG is NOT notarized. Use it on this Mac only."
 fi
 
+mv "${WORK_DMG}" "${DMG_FILE}"
+rm -rf "${WORK_DIR}"
+
 echo ""
+echo "DMG created: ${DMG_FILE}"
 echo "File size: $(du -h "${DMG_FILE}" | cut -f1)"
