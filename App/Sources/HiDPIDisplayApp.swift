@@ -1110,6 +1110,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // follow in either case.
         if isActive && !screensAsleep {
             if monitorWasAway {
+                // macOS refuses each mirror on a monitor that a game has captured. The end
+                // of the game is not always a display change. So wait, and look within 30 s.
+                if let monitor = findExternalDisplay(), VDMDisplayIsCaptured(monitor) {
+                    looksWithoutMirror = 0
+                    return
+                }
                 // A virtual display that is gone needs a new one. When it is there,
                 // another app has the monitor, for example a game or a slide show. A new
                 // one would fail too, and the third failure ends the preset. So the app

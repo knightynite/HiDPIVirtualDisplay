@@ -119,6 +119,12 @@ func monitorCases() {
                 if how.contains("goes away") { after(5); World.displays.removeAll { $0.id == id }; World.notify("the virtual display goes away") }
                 after(seconds); World.change("G9") { $0.captured = false; $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60)
                 expectSetup("after the game", below, main: "laptop"); if !how.contains("goes away") { expect(World.app!.currentVirtualID == id, "a new virtual display") } } } } }
+    // The game had the monitor from its return on, and did not change the mirror or the mode. Then its end is no display change (measured on macOS 27.2).
+    for seconds in [20.0, 100, 700, 3600] { for away in [2.0, 9] {
+        scenario("a game captures the monitor at its return after \(Int(away)) s, for \(Int(seconds)) s, and its end is no display change") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+            World.unplug("G9"); after(away); quietly { World.plug(G9); World.change("G9") { $0.captured = true } }; World.notify("+ G9, and the game has it"); after(seconds)
+            let attempts = World.mirrorAttempts; World.change("G9") { $0.captured = false }; after(45); expect(World.mirrorAttempts > attempts, "no attempt in 45 s after the game")
+            expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } } }
     // The preset is off when the game starts, or goes off in that time. It must come back after the game.
     for seconds in [30.0, 100, 3600] {
         for how in ["the app starts", "the app starts, and the Mac sleeps and wakes", "the G9 leaves for 40 s", "the user picks another preset", "the user picks the same preset"] {
