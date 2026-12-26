@@ -86,12 +86,15 @@ static CGFloat cfDictGetFixed16(CFDictionaryRef dict, CFStringRef key) {
     return (CGFloat)raw / 65536.0;
 }
 
-static inline BOOL VDMIsOurVirtualDisplay(CGDirectDisplayID d) {
-    uint32_t vendor = CGDisplayVendorNumber(d);
-    uint32_t model = CGDisplayModelNumber(d);
+/// True for a virtual display that this app made, by the IDs that macOS reports.
+/// All four values of the notch display must match, so that a real Apple display
+/// does not pass. isOurVirtualDisplay() in HiDPIDisplayApp.swift is the same
+/// rule, and App/Tests/notch-menu-bar.sh runs both on one table.
+static BOOL VDMIsOurVirtualDisplay(CGDirectDisplayID displayID) {
+    uint32_t vendor = CGDisplayVendorNumber(displayID);
     if (vendor == 0x1234) return YES;
-    if (vendor == 0x0610 && model == 0x0F93 && !CGDisplayIsBuiltin(d)) return YES;
-    return NO;
+    return vendor == 0x0610 && CGDisplayModelNumber(displayID) == 0x0F93 &&
+           CGDisplaySerialNumber(displayID) == 0x4871 && !CGDisplayIsBuiltin(displayID);
 }
 
 @implementation VirtualDisplayManager

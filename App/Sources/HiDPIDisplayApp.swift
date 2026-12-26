@@ -28,14 +28,6 @@ func debugLog(_ message: String) {
     }
 }
 
-func isOurVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
-    let vendor = CGDisplayVendorNumber(displayID)
-    let model = CGDisplayModelNumber(displayID)
-    if vendor == 0x1234 { return true }
-    if vendor == 0x0610 && model == 0x0F93 && CGDisplayIsBuiltin(displayID) == 0 { return true }
-    return false
-}
-
 // MARK: - Launch Agent Manager
 
 class LaunchAgentManager {
@@ -1510,7 +1502,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nil
     }
 
-    // Check if there's an orphaned virtual display (vendor 0x1234) that we created
+    // Check if there's an orphaned virtual display that we created
     func hasOrphanedVirtualDisplay() -> Bool {
         var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
         var displayCount: UInt32 = 0
@@ -3803,6 +3795,18 @@ extension CGDisplayMode {
         return pixelWidth == nativeWidth && pixelHeight == nativeHeight &&
                width == pixelWidth && height == pixelHeight
     }
+}
+
+/// True for a virtual display that this app made, by the IDs that macOS reports.
+/// The normal one has vendor 0x1234. The notch display has the vendor and product
+/// of an Apple panel, so its serial number must be ours as well: a real Apple
+/// display does not pass. VDMIsOurVirtualDisplay() in VirtualDisplayManager.m is
+/// the same rule, and App/Tests/notch-menu-bar.sh runs both on the same displays.
+func isOurVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+    let vendor = CGDisplayVendorNumber(displayID)
+    if vendor == 0x1234 { return true }
+    return vendor == 0x0610 && CGDisplayModelNumber(displayID) == 0x0F93
+        && CGDisplaySerialNumber(displayID) == 0x4871 && CGDisplayIsBuiltin(displayID) == 0
 }
 
 struct PresetConfig {
