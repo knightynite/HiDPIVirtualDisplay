@@ -786,6 +786,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var monitorControlsItem: NSMenuItem?
     private weak var otherAppItem: NSMenuItem?
     private weak var endWaitItem: NSMenuItem?
+    private weak var idleStatusItem: NSMenuItem?      // the first row without a preset
     var presetWaitsForOtherApp = false, looksWithoutMonitor = 0
     var pickedMonitor: CGDirectDisplayID?   // the one that was there when the user picked the preset
 
@@ -2294,6 +2295,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let statusItem = NSMenuItem(title: panelOwnModeStatus() ?? "No HiDPI active", action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
             menu.addItem(statusItem)
+            idleStatusItem = statusItem
             addOtherAppItem(to: menu)
             // A preset that only waits can be switched off too.
             let disableItem = NSMenuItem(title: "Disable HiDPI", action: #selector(disableHiDPIAction), keyEquivalent: "")
@@ -2520,6 +2522,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitorControlsItem?.isHidden = !g9IsPresent()
         otherAppItem?.isHidden = !waitsForOtherApp()
         endWaitItem?.isHidden = !presetWaitsForOtherApp
+        idleStatusItem?.title = panelOwnModeStatus() ?? "No HiDPI active"
     }
 
     /// True when the monitor is a Samsung G9. It writes nothing to the log,
