@@ -2241,10 +2241,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             context.virtualHeight = mode.pixelHeight
             context.refreshRate = boundPanelPinRate > 0 ? boundPanelPinRate : mode.refreshRate
         } else if let mode = CGDisplayCopyDisplayMode(panel) {
-            // No mirror: report the signal the panel is in now, not its native size.
+            // No mirror: report the signal the panel gets now. In a smaller mode
+            // the Mac scales the picture and still sends the native size (measured
+            // on an M4 Max with 5120x1440 at 1x on a 7680x2160 panel). The size of
+            // the mode counts only when the panel has no native mode at this rate.
             context.refreshRate = mode.refreshRate
-            context.nativeWidth = mode.pixelWidth
-            context.nativeHeight = mode.pixelHeight
+            let nativeRates = nativeRefreshRates(panel, includingVRR: true).map { Int($0.rounded()) }
+            if !nativeRates.contains(Int(mode.refreshRate.rounded())) {
+                context.nativeWidth = mode.pixelWidth
+                context.nativeHeight = mode.pixelHeight
+            }
         }
         return context
     }
@@ -2929,7 +2935,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Every refresh rate the panel offers on its native pixel grid, ascending.
     /// Empty when the native size can't be read or the panel publishes no rate
     /// there, in which case callers keep their pre-1.2.6 behavior.
-    func nativeRefreshRates(_ displayID: CGDirectDisplayID) -> [Double] {
+    /// `includingVRR` adds the variable rates, for a readout only.
+    func nativeRefreshRates(_ displayID: CGDirectDisplayID, includingVRR: Bool = false) -> [Double] {
         var nativeWidth = 0, nativeHeight = 0
         guard VDMNativePixelSize(displayID, &nativeWidth, &nativeHeight) else { return [] }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -2945,7 +2952,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rates = modes.compactMap { mode -> Double? in
             guard mode.isUsableForDesktopGUI(), mode.isNativeGrid(nativeWidth, nativeHeight),
                   mode.refreshRate > 0,
-                  !VDMDisplayModeIsVRR(displayID, mode) else { return nil }
+                  includingVRR || !VDMDisplayModeIsVRR(displayID, mode) else { return nil }
             return mode.refreshRate
         }
         return Array(Set(rates)).sorted()
