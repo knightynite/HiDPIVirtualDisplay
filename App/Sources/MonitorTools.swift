@@ -19,6 +19,7 @@ struct MonitorContext {
     var vendor: UInt32 = 0
     var model: UInt32 = 0
     var hiDPIActive = false
+    var streamActive = false               // the stream shows the virtual display, not a mirror
     var virtualWidth = 0                   // framebuffer pixels of the virtual display
     var virtualHeight = 0
     var nativeWidth = 0                    // panel native pixels (0 = unknown)
@@ -321,7 +322,10 @@ struct LinkInfo {
 /// every mirrored preset flashed at 120 Hz when Spotlight animated under full
 /// GPU load on at least one of them, the base M5 also flashed with Spotlight
 /// alone and showed a few thin lines at 60 Hz, a smaller preset was no better,
-/// and the panel's own modes never flashed. See docs/pink-flashes.md.
+/// and the panel's own modes never flashed. 60 Hz gives fewer flashes, but not
+/// none: the M4 Max with a busy GPU had 11 in one run, and a user with a base M5
+/// saw pink boxes in 1 and black boxes in 3 of 10 Spotlight openings (issue
+/// #11). See docs/pink-flashes.md.
 struct ArtifactRisk {
     enum Level { case none, low, possible, high }
     var level: Level = .none
@@ -358,6 +362,8 @@ struct ArtifactRisk {
 
     static func estimate(_ context: MonitorContext, baseChip: Bool) -> ArtifactRisk {
         var risk = ArtifactRisk()
+        // The numbers are for the mirror. The stream does not use one.
+        guard !context.streamActive else { return risk }
         guard context.hiDPIActive, context.virtualWidth > 0, context.refreshRate > 0 else { return risk }
         let rate = Int(context.refreshRate.rounded())
         let pixelRate = Double(context.virtualWidth) * Double(context.virtualHeight) * context.refreshRate / 1e9
@@ -369,14 +375,14 @@ struct ArtifactRisk {
             risk.headline = baseChip
                 ? "Pink flashes: can appear when Spotlight opens, for \(load)"
                 : "Pink flashes: can appear when Spotlight opens under GPU load, for \(load)"
-            risk.advice = ["Settings > Refresh Rate > 60 Hz removes most of them", ownModes]
+            risk.advice = ["Settings > Refresh Rate > 60 Hz gives fewer flashes", ownModes]
         } else if baseChip {
             risk.level = .possible
             risk.headline = "Pink flashes: a few are possible for \(load)"
             risk.advice = [ownModes]
         } else {
             risk.level = .low
-            risk.headline = "Pink flashes: unlikely for \(load)"
+            risk.headline = "Pink flashes: a few are possible under GPU load, for \(load)"
         }
         return risk
     }
@@ -572,7 +578,10 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
             lines.append("Link: not reported by macOS for this connection")
         }
 
-        if risk.level != .none || gpu != nil { lines.append(nil) }
+        if risk.level != .none || context.streamActive || gpu != nil { lines.append(nil) }
+        if context.streamActive {
+            lines.append("Stream in Place of Mirror is on. It shows the virtual display without the mirror")
+        }
         if risk.level != .none {
             lines.append((risk.level == .high ? "⚠ " : "") + risk.headline)
             for line in risk.advice { lines.append("   " + line) }
@@ -581,7 +590,7 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
             lines.append("GPU load now: \(gpu)%" + (gpu >= 85 ? " (high)" : ""))
         }
         if risk.level != .none {
-            lines.append("Estimate from your settings. The app cannot detect the boxes")
+            lines.append("Estimate from your settings. The app cannot detect the flashes")
         }
         return lines
     }

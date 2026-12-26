@@ -8,6 +8,7 @@ import CoreGraphics
 import Security
 
 func debugLog(_ message: String) {
+    let message = shortSerials(message)
     NSLog("HiDPI: %@", message)
     // Also write to a file for easier debugging
     let logFile = "/tmp/g9helper.log"
@@ -26,6 +27,16 @@ func debugLog(_ message: String) {
             FileManager.default.createFile(atPath: logFile, contents: data)
         }
     }
+}
+
+/// Users post the log in public, and a serial number belongs to one monitor. In
+/// each display name in `text` (vendor_model_serial) this keeps only the last
+/// three digits of the serial number: 19501_29814_…123. A display without a
+/// serial number stays 19501_29814_0. debugLog() sends every line through this,
+/// so write a display there as displayFingerprint() does. The saved settings
+/// keep the full number.
+func shortSerials(_ text: String) -> String {
+    text.replacingOccurrences(of: "([0-9]+_[0-9]+_)[0-9]+([0-9]{3})", with: "$1…$2", options: .regularExpression)
 }
 
 // MARK: - Launch Agent Manager
@@ -115,23 +126,13 @@ class LaunchAgentManager {
         return true
     }
 
+    /// Remove the launch agent plist. There is no `launchctl unload` here: when
+    /// launchd started this app, this process is the job, and an unload ends it
+    /// before the file is gone. The setting then stayed on. Without the file,
+    /// launchd forgets the job at the next login. Until then the job stays
+    /// loaded, and launchd still starts the app again after the exit in
+    /// relaunchApp(). A quit ends the app for good, as before.
     func uninstall() -> Bool {
-        // Unload the agent first
-        let unload = Process()
-        unload.launchPath = "/bin/launchctl"
-        unload.arguments = ["unload", plistPath]
-        do {
-            try unload.run()
-            unload.waitUntilExit()
-            if unload.terminationStatus != 0 {
-                debugLog("launchctl unload returned status \(unload.terminationStatus)")
-                // Agent might not be loaded (e.g., fresh install before reboot) — continue with file removal
-            }
-        } catch {
-            debugLog("launchctl unload failed to run: \(error)")
-        }
-
-        // Remove the plist file
         do {
             try FileManager.default.removeItem(atPath: plistPath)
             debugLog("Launch agent uninstalled")
@@ -464,6 +465,11 @@ class UpdateChecker {
                 return
             }
 
+            if let problem = UpdateChecker.httpProblem(response) {
+                completion(.failure(NSError(domain: "UpdateChecker", code: -3, userInfo: [NSLocalizedDescriptionKey: problem])))
+                return
+            }
+
             guard let data = data else {
                 completion(.failure(NSError(domain: "UpdateChecker", code: -2, userInfo: [NSLocalizedDescriptionKey: "No data received"])))
                 return
@@ -476,6 +482,23 @@ class UpdateChecker {
                 completion(.failure(error))
             }
         }.resume()
+    }
+
+    /// Returns nil for an answer with HTTP status 200. Otherwise returns a short
+    /// reason for the user and the log. URLSession gives no error for another
+    /// status, and an error page has a body too.
+    static func httpProblem(_ response: URLResponse?) -> String? {
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            return "GitHub gave no HTTP answer. Try again later."
+        }
+        switch status {
+        case 200:
+            return nil
+        case 403, 429:
+            return "GitHub answered with HTTP status \(status). This can be its limit for requests from one network. Try again in an hour."
+        default:
+            return "GitHub answered with HTTP status \(status). Try again later."
+        }
     }
 
     private func handleReleaseInfo(_ release: GitHubRelease, manual: Bool = false) {
@@ -519,22 +542,34 @@ class UpdateChecker {
     private func showUpdateAlert(release: GitHubRelease, latestVersion: String) {
         let alert = NSAlert()
         alert.messageText = "Update Available"
-        alert.informativeText = "G9 Helper \(latestVersion) is available (you have \(currentVersion)).\n\n\(release.name ?? "")\n\nWould you like to download it?"
+        alert.informativeText = "G9 Helper \(latestVersion) is available (you have \(currentVersion)).\n\n\(release.name ?? "")\n\nWould you like to download it? To install it, you quit G9 Helper and then choose your preset again."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Download")
         alert.addButton(withTitle: "Later")
         alert.addButton(withTitle: "Skip This Version")
 
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
-            downloadUpdate(release: release)
-        case .alertThirdButtonReturn:
-            UserDefaults.standard.set(latestVersion, forKey: kSkippedVersionKey)
-            debugLog("User skipped version \(latestVersion)")
-        default:
-            break
+        present(alert) { [self] response in
+            switch response {
+            case .alertFirstButtonReturn:
+                downloadUpdate(release: release)
+            case .alertThirdButtonReturn:
+                UserDefaults.standard.set(latestVersion, forKey: kSkippedVersionKey)
+                debugLog("User skipped version \(latestVersion)")
+            default:
+                break
+            }
         }
+    }
+
+    /// Show an alert from a block of the run loop, not from a block of the main
+    /// dispatch queue. That queue starts no other block while one runs, so an
+    /// alert in such a block stopped it until the user answered. The saved
+    /// preset comes back through the main queue and had to wait too.
+    private func present(_ alert: NSAlert, then: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+            then(alert.runModal())
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func showUpToDateAlert() {
@@ -543,7 +578,7 @@ class UpdateChecker {
         alert.informativeText = "G9 Helper \(currentVersion) is the latest version."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 
     private func showError(_ message: String) {
@@ -552,12 +587,12 @@ class UpdateChecker {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 
     private func downloadUpdate(release: GitHubRelease) {
-        // Find the DMG asset
-        guard let dmgAsset = release.assets.first(where: { $0.name.hasSuffix(".dmg") }) else {
+        // Find the DMG asset. The name can end in .dmg or in .DMG.
+        guard let dmgAsset = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) else {
             debugLog("No DMG found in release")
             // Fallback to opening release page
             if let url = URL(string: release.htmlUrl) {
@@ -583,55 +618,68 @@ class UpdateChecker {
             return
         }
 
+        let releasesPage = "github.com/\(repoOwner)/\(repoName)/releases"
         let downloadTask = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
+            // The file work is done here and not in a block of the main queue:
+            // URLSession can delete its file as soon as this handler returns.
+            // On macOS 27.2 the file was gone in less than 2 ms, except while a
+            // connection was open that the same download had opened. With such a
+            // block, a first download was often saved and the next one was lost.
+            func fail(_ message: String) {
+                DispatchQueue.main.async { self?.showError(message) }
+            }
+            StatusWindowController.shared.hide()
+
+            if let error = error {
+                fail("Download failed: \(error.localizedDescription)")
+                return
+            }
+
+            if let problem = UpdateChecker.httpProblem(response) {
+                debugLog("Download failed: \(problem)")
+                fail("Download failed: \(problem)")
+                return
+            }
+
+            guard let tempURL = tempURL else {
+                fail("Download failed: No file received")
+                return
+            }
+
+            // Refuse to open anything that is not signed by the release
+            // certificate. A compromised release or a redirected
+            // download then fails closed instead of reaching the user.
+            // The app does not open the releases page here, because the page
+            // offers the same file.
+            if let problem = UpdateChecker.signatureProblem(at: tempURL) {
+                debugLog("Update rejected: \(problem)")
+                try? FileManager.default.removeItem(at: tempURL)
+                fail("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Try again later. You can open the releases page yourself (\(releasesPage)), but it can have the same file.")
+                return
+            }
+
+            // Move to Downloads folder
+            let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            let destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
+
+            do {
+                // Remove existing file if present
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destURL)
+            } catch {
+                fail("Could not save update: \(error.localizedDescription)")
+                return
+            }
+            debugLog("Downloaded to the Downloads folder: \(dmgAsset.name)")
+
             DispatchQueue.main.async {
-                StatusWindowController.shared.hide()
+                // Open the DMG
+                NSWorkspace.shared.open(destURL)
 
-                if let error = error {
-                    self?.showError("Download failed: \(error.localizedDescription)")
-                    return
-                }
-
-                guard let tempURL = tempURL else {
-                    self?.showError("Download failed: No file received")
-                    return
-                }
-
-                // Move to Downloads folder
-                let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-                let destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
-
-                do {
-                    // Remove existing file if present
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        try FileManager.default.removeItem(at: destURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: destURL)
-
-                    debugLog("Downloaded to: \(destURL.path)")
-
-                    // Refuse to open anything that is not signed by the release
-                    // certificate. A compromised release or a redirected
-                    // download then fails closed instead of reaching the user.
-                    if let problem = UpdateChecker.signatureProblem(at: destURL) {
-                        debugLog("Update rejected: \(problem)")
-                        try? FileManager.default.removeItem(at: destURL)
-                        self?.showError("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Download the update from the releases page instead.")
-                        if let page = URL(string: release.htmlUrl) {
-                            NSWorkspace.shared.open(page)
-                        }
-                        return
-                    }
-
-                    // Open the DMG
-                    NSWorkspace.shared.open(destURL)
-
-                    // Show instructions
-                    self?.showInstallInstructions()
-
-                } catch {
-                    self?.showError("Could not save update: \(error.localizedDescription)")
-                }
+                // Show instructions
+                self?.showInstallInstructions()
             }
         }
         downloadTask.resume()
@@ -650,7 +698,15 @@ class UpdateChecker {
         guard created == errSecSuccess, let code = staticCode else {
             return "no code signature, status \(created)"
         }
-        let text = "anchor apple generic and certificate leaf[subject.OU] = \"\(releaseTeamID)\"" as CFString
+        // The two fields stand for Apple's Developer ID authority and for a
+        // Developer ID Application certificate. The team alone also fits the
+        // team's development certificates.
+        let text = """
+            anchor apple generic \
+            and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+            and certificate leaf[subject.OU] = "\(releaseTeamID)"
+            """ as CFString
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(text, [], &requirement) == errSecSuccess,
               let req = requirement else {
@@ -663,10 +719,13 @@ class UpdateChecker {
     private func showInstallInstructions() {
         let alert = NSAlert()
         alert.messageText = "Update Downloaded"
-        alert.informativeText = "The update has been downloaded and opened.\n\n1. Drag the new G9 Helper to Applications\n2. Replace the existing version\n3. Relaunch G9 Helper"
+        // Quit comes first: the new version closes itself while the old one
+        // runs. A Quit also clears the active preset. The menu items are grey
+        // while this message is open, so OK comes before Quit.
+        alert.informativeText = "The update is downloaded and open in the Finder.\n\n1. Click OK, then choose Quit in the G9 Helper menu.\n2. Drag the new G9 Helper to Applications and replace the old one.\n3. Open G9 Helper and choose your preset again."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 }
 
@@ -2271,6 +2330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         context.vendor = CGDisplayVendorNumber(panel)
         context.model = CGDisplayModelNumber(panel)
         context.hiDPIActive = mirrored && currentVirtualID != 0
+        context.streamActive = context.hiDPIActive && streamActive
 
         var width = 0, height = 0
         if mirrored && boundPanelNativeWidth > 0 {
@@ -2300,10 +2360,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             context.virtualHeight = mode.pixelHeight
             context.refreshRate = boundPanelPinRate > 0 ? boundPanelPinRate : mode.refreshRate
         } else if let mode = CGDisplayCopyDisplayMode(panel) {
-            // No mirror: report the signal the panel is in now, not its native size.
+            // No mirror: report the signal the panel gets now. In a smaller mode
+            // the Mac scales the picture and still sends the native size (measured
+            // on an M4 Max with 5120x1440 at 1x on a 7680x2160 panel). The size of
+            // the mode counts only when the panel has no native mode at this rate.
             context.refreshRate = mode.refreshRate
-            context.nativeWidth = mode.pixelWidth
-            context.nativeHeight = mode.pixelHeight
+            let nativeRates = nativeRefreshRates(panel, includingVRR: true).map { Int($0.rounded()) }
+            if !nativeRates.contains(Int(mode.refreshRate.rounded())) {
+                context.nativeWidth = mode.pixelWidth
+                context.nativeHeight = mode.pixelHeight
+            }
         }
         return context
     }
@@ -3042,7 +3108,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Every refresh rate the panel offers on its native pixel grid, ascending.
     /// Empty when the native size can't be read or the panel publishes no rate
     /// there, in which case callers keep their pre-1.2.6 behavior.
-    func nativeRefreshRates(_ displayID: CGDirectDisplayID) -> [Double] {
+    /// `includingVRR` adds the variable rates, for a readout only.
+    func nativeRefreshRates(_ displayID: CGDirectDisplayID, includingVRR: Bool = false) -> [Double] {
         var nativeWidth = 0, nativeHeight = 0
         guard VDMNativePixelSize(displayID, &nativeWidth, &nativeHeight) else { return [] }
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -3058,7 +3125,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rates = modes.compactMap { mode -> Double? in
             guard mode.isUsableForDesktopGUI(), mode.isNativeGrid(nativeWidth, nativeHeight),
                   mode.refreshRate > 0,
-                  !VDMDisplayModeIsVRR(displayID, mode) else { return nil }
+                  includingVRR || !VDMDisplayModeIsVRR(displayID, mode) else { return nil }
             return mode.refreshRate
         }
         return Array(Set(rates)).sorted()
@@ -3815,7 +3882,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(vendor, forKey: kBoundMonitorVendorKey)
         UserDefaults.standard.set(model, forKey: kBoundMonitorModelKey)
         UserDefaults.standard.set(serial, forKey: kBoundMonitorSerialKey)
-        debugLog("Saved monitor fingerprint: vendor=\(vendor), model=\(model), serial=\(serial)")
+        debugLog("Saved monitor fingerprint: \(vendor)_\(model)_\(serial)")
     }
 
     /// True when `displayID` is the monitor the saved preset was applied to.
@@ -3897,11 +3964,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if displayMatchesSavedFingerprint(displayID) {
                 return true
             }
-            seen.append("(\(vendorID),\(CGDisplayModelNumber(displayID)),\(CGDisplaySerialNumber(displayID)))")
+            seen.append(displayFingerprint(displayID))
         }
 
         if !seen.isEmpty {
-            debugLog("Monitor mismatch: saved=(\(savedVendor),\(savedModel),\(savedSerial)) connected=\(seen.joined(separator: " ")) — skipping auto-apply")
+            debugLog("Monitor mismatch: saved=\(savedVendor)_\(savedModel)_\(savedSerial) connected=\(seen.joined(separator: " ")) — skipping auto-apply")
         }
         return false
     }
@@ -3956,6 +4023,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func quitApp() {
         debugLog("Quit requested by user")
+        // The teardown changes the displays, and the handler answered that by
+        // attaching the mirror again.
+        stopDisplayChangeMonitoring()
         disableHiDPISync()
         NSApp.terminate(nil)
     }
