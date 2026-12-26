@@ -4,6 +4,7 @@
 #  1. the rule for our own displays, in Swift and in Objective-C, and that every place uses it
 #  2. the manager: what it asks for, and the normal display after each failed step
 #  3. the menu row and the restart, for each state of the app
+#  4. the mode of the virtual display: the log line, and the correction of a wrong mode
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -293,7 +294,26 @@ func CGDisplayModelNumber(_ id: UInt32) -> UInt32 { model }
 func CGDisplaySerialNumber(_ id: UInt32) -> UInt32 { serial }
 func CGDisplayIsBuiltin(_ id: UInt32) -> Int32 { builtin }
 
-func debugLog(_ message: String) {}
+// The modes of the virtual display. The code from the app gets these names in place of the
+// CoreGraphics ones, so it cannot reach a display of this Mac.
+struct TestDisplayMode { let width, height, pixelWidth, pixelHeight: Int }
+var currentMode: TestDisplayMode?
+func TestDisplayCopyDisplayMode(_ id: UInt32) -> TestDisplayMode? { currentMode }
+func TestDisplayCopyAllDisplayModes(_ id: UInt32, _ options: CFDictionary) -> Any? {
+    [(10240, 2880, 10240), (5120, 1440, 5120), (5120, 1440, 10240)].map {
+        TestDisplayMode(width: $0.0, height: $0.1, pixelWidth: $0.2, pixelHeight: $0.2 * 9 / 32)
+    }
+}
+func TestBeginDisplayConfiguration(_ config: inout CGDisplayConfigRef?) -> CGError { .success }
+func TestConfigureDisplayWithDisplayMode(_ config: CGDisplayConfigRef?, _ id: UInt32, _ mode: TestDisplayMode, _ options: CFDictionary?) { currentMode = mode }
+func TestCompleteDisplayConfiguration(_ config: CGDisplayConfigRef?, _ option: CGConfigureOption) -> CGError { .success }
+struct NSScreen {
+    static var screens: [NSScreen] = []
+    let deviceDescription: [NSDeviceDescriptionKey: Any], safeAreaInsets: NSEdgeInsets
+}
+
+var logged: [String] = []
+func debugLog(_ message: String) { logged.append(message) }
 struct UserDefaults {
     static let standard = Self()
     static var option = false
@@ -313,7 +333,7 @@ final class VirtualDisplayManager {
     static let instance = VirtualDisplayManager()
     static func shared() -> VirtualDisplayManager { instance }
     static func notchMenuBarAvailable() -> Bool { available }
-    var notchFailure: String?
+    var notchFailure: String?, notchDisplayInUse = false
 }
 final class Setup: NSObject {
     let kEnableNotchMenuBarKey = "notch"
@@ -324,9 +344,14 @@ final class Setup: NSObject {
     func saveCurrentDisplayArrangement() { if !isSettingUp && !isRestarting { saves += 1 } }
     func relaunchApp() { restarts += 1 }
     func rebuildMenu() {}
+    var virtualDisplayConfig: PresetConfig?, unreadableModeID: UInt32 = 0
+    var virtualModeFixTimes: [Date] = [], virtualModeRecheckPending = false
 SWIFT
-sed -En '/^    (@objc )?func (notchMenuBarWanted|notchMenuBarItems|toggleNotchMenuBar)\(/,/^    }/p' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (notchMenuBarWanted|notchMenuBarItems|toggleNotchMenuBar|logNotchDisplay|ensureVirtualDisplayMode)\(/,/^    }/ {
+    s/CG(DisplayCopy|BeginDisplay|ConfigureDisplay|CompleteDisplay)/Test\1/g; s/\[CGDisplayMode\]/[TestDisplayMode]/
+    s/^    func ensure/    @discardableResult&/; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
+sed -n '/^struct PresetConfig {/,/^}/p' Sources/HiDPIDisplayApp.swift
 sed -n '/^func isOurVirtualDisplay(/,/^}/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'
 var failures = 0, checks = 0
@@ -388,7 +413,29 @@ for (state, option, stream, wanted, clickable, line, restart) in cases {
 VirtualDisplayManager.available = false
 check(Setup().notchMenuBarItems().isEmpty, "no private classes: the row is there")
 
-print("\(failures) failures in \(checks) checks of the rule and the option in the app")
+// 4. The mode that the app reads for its own display, and what the log says about it.
+let app = Setup()
+app.virtualDisplayConfig = PresetConfig(name: "test", width: 10240, height: 2880, logicalWidth: 5120, logicalHeight: 1440, ppi: 140, hiDPI: true)
+(vendor, model, serial, builtin) = (0x0610, 0x0F93, 0x4871, 0)
+func lines(_ code: () -> Void) -> String { logged = []; code(); return logged.joined(separator: "\n") }
+for id: UInt32 in [7, 8] {
+    app.currentVirtualID = id
+    let first = lines { app.ensureVirtualDisplayMode() }, second = lines { app.ensureVirtualDisplayMode() }
+    check(first.contains("virtual display \(id): mode not readable") && second.isEmpty, "no mode, display \(id): the log says '\(first)', then '\(second)'")
+}
+NSScreen.screens = [NSScreen(deviceDescription: [NSDeviceDescriptionKey("NSScreenNumber"): UInt32(8)], safeAreaInsets: NSEdgeInsets(top: 48.5, left: 0, bottom: 0, right: 0))]
+check(lines(app.logNotchDisplay).isEmpty, "the normal display: the log has a line about the notch display")
+VirtualDisplayManager.instance.notchDisplayInUse = true
+let noMode = lines(app.logNotchDisplay)
+check(noMode.contains("Notch display 8: IDs 0610 0F93 4871, built-in 0, known as ours: yes, mode not readable, space for the notch: 48.5 points"), "no mode: the log says '\(noMode)'")
+currentMode = TestDisplayMode(width: 800, height: 600, pixelWidth: 1600, pixelHeight: 1200)
+let fix = lines { app.ensureVirtualDisplayMode() }
+check(fix.contains("was at 800x600 on 1600x1200 pixels, set to 5120x1440: ok") && currentMode?.pixelWidth == 10240, "800x600: the log says '\(fix)', the mode is \(currentMode!)")
+currentMode = TestDisplayMode(width: 5120, height: 1440, pixelWidth: 10240, pixelHeight: 2880)
+let right = lines { app.ensureVirtualDisplayMode(); app.logNotchDisplay() }
+check(right.contains("yes, mode 5120x1440 on 10240x2880 pixels, space") && logged.count == 1, "the mode of the preset: the log says '\(right)'")
+
+print("\(failures) failures in \(checks) checks of the rule, the option and the mode in the app")
 exit(failures == 0 ? 0 : 1)
 SWIFT
 } | swift -

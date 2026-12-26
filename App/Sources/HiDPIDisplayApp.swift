@@ -749,6 +749,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Times of the latest mode corrections on the virtual display.
     private var virtualModeFixTimes: [Date] = []
     private var virtualModeRecheckPending = false
+    /// The last virtual display whose mode was not readable, so that the log says it once.
+    private var unreadableModeID: CGDirectDisplayID = 0
     private var lastPanelPlacement: Date?
     private let kKeepPrimaryDisplayKey = "keepExternalAsMainDisplay"  // Keep the external monitor as the main display (menu bar)
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
@@ -1194,8 +1196,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// is correct.
     @discardableResult
     func ensureVirtualDisplayMode() -> Bool {
-        guard currentVirtualID != 0, let config = virtualDisplayConfig,
-              let current = CGDisplayCopyDisplayMode(currentVirtualID) else { return true }
+        guard currentVirtualID != 0, let config = virtualDisplayConfig else { return true }
+        guard let current = CGDisplayCopyDisplayMode(currentVirtualID) else {
+            // Nothing to compare the preset with, so a wrong mode would stay.
+            if unreadableModeID != currentVirtualID {
+                unreadableModeID = currentVirtualID
+                debugLog("WARNING: virtual display \(currentVirtualID): mode not readable, a wrong mode is not corrected")
+            }
+            return true
+        }
         let width = Int(config.logicalWidth), height = Int(config.logicalHeight), pixelWidth = Int(config.width)
         if current.width == width && current.height == height && current.pixelWidth == pixelWidth { return true }
 
@@ -3560,16 +3569,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// For bug reports: what macOS reports for the notch display, and the space it
-    /// keeps for the notch at the top. 0 points means a normal menu bar.
+    /// keeps for the notch at the top. 0 points means a normal menu bar. The mode is
+    /// in the line because a test tool got none for a display that it had made itself.
+    /// Without a mode, ensureVirtualDisplayMode() cannot correct a wrong one.
     func logNotchDisplay() {
         guard VirtualDisplayManager.shared().notchDisplayInUse else { return }
         let id = currentVirtualID
         let screen = NSScreen.screens.first {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == id
         }
-        debugLog(String(format: "  Notch display %u: IDs %04X %04X %04X, built-in %d, known as ours: %@, space for the notch: %@", id,
+        let mode = CGDisplayCopyDisplayMode(id).map {
+            "mode \($0.width)x\($0.height) on \($0.pixelWidth)x\($0.pixelHeight) pixels"
+        } ?? "mode not readable"
+        debugLog(String(format: "  Notch display %u: IDs %04X %04X %04X, built-in %d, known as ours: %@, %@, space for the notch: %@", id,
                         CGDisplayVendorNumber(id), CGDisplayModelNumber(id), CGDisplaySerialNumber(id), CGDisplayIsBuiltin(id),
-                        isOurVirtualDisplay(id) ? "yes" : "NO", screen.map { "\($0.safeAreaInsets.top) points" } ?? "no screen found"))
+                        isOurVirtualDisplay(id) ? "yes" : "NO", mode, screen.map { "\($0.safeAreaInsets.top) points" } ?? "no screen found"))
     }
 
     func verifyBackingScale(externalID: CGDirectDisplayID, config: PresetConfig) {
