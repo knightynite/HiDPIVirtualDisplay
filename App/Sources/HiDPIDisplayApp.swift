@@ -355,9 +355,11 @@ class StatusWindowController {
         titleLabel.textColor = NSColor.labelColor
         contentView.addSubview(titleLabel)
 
-        // Status label
-        let statusLabel = NSTextField(labelWithString: message)
-        statusLabel.frame = NSRect(x: 30, y: 20, width: 240, height: 20)
+        // Status label, with space for two lines
+        let statusLabel = NSTextField(wrappingLabelWithString: message)
+        statusLabel.isSelectable = false
+        statusLabel.maximumNumberOfLines = 2
+        statusLabel.frame = NSRect(x: 12, y: 8, width: 276, height: 34)
         statusLabel.font = NSFont.systemFont(ofSize: 12)
         statusLabel.textColor = NSColor.secondaryLabelColor
         statusLabel.alignment = .center
@@ -3409,7 +3411,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             panelOwnModeNote = nil
             debugLog("ERROR: could not switch the panel to its own \(label) mode")
-            StatusWindowController.shared.updateStatus("The monitor does not offer \(label)")
+            StatusWindowController.shared.updateStatus(anotherAppHoldsADisplay()
+                ? "An app in full screen blocks this change. Choose the preset again when it ends."
+                : "The monitor does not offer \(label)")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             StatusWindowController.shared.hide()
