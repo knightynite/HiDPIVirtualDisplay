@@ -454,6 +454,11 @@ class UpdateChecker {
                 return
             }
 
+            if let problem = UpdateChecker.httpProblem(response) {
+                completion(.failure(NSError(domain: "UpdateChecker", code: -3, userInfo: [NSLocalizedDescriptionKey: problem])))
+                return
+            }
+
             guard let data = data else {
                 completion(.failure(NSError(domain: "UpdateChecker", code: -2, userInfo: [NSLocalizedDescriptionKey: "No data received"])))
                 return
@@ -466,6 +471,23 @@ class UpdateChecker {
                 completion(.failure(error))
             }
         }.resume()
+    }
+
+    /// Returns nil for an answer with HTTP status 200. Otherwise returns a short
+    /// reason for the user and the log. URLSession gives no error for another
+    /// status, and an error page has a body too.
+    static func httpProblem(_ response: URLResponse?) -> String? {
+        guard let status = (response as? HTTPURLResponse)?.statusCode else {
+            return "GitHub gave no HTTP answer. Try again later."
+        }
+        switch status {
+        case 200:
+            return nil
+        case 403, 429:
+            return "GitHub answered with HTTP status \(status). This can be its limit for requests from one network. Try again in an hour."
+        default:
+            return "GitHub answered with HTTP status \(status). Try again later."
+        }
     }
 
     private func handleReleaseInfo(_ release: GitHubRelease, manual: Bool = false) {
@@ -579,6 +601,12 @@ class UpdateChecker {
 
                 if let error = error {
                     self?.showError("Download failed: \(error.localizedDescription)")
+                    return
+                }
+
+                if let problem = UpdateChecker.httpProblem(response) {
+                    debugLog("Download failed: \(problem)")
+                    self?.showError("Download failed: \(problem)")
                     return
                 }
 
