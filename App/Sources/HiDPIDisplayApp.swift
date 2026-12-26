@@ -596,60 +596,65 @@ class UpdateChecker {
         }
 
         let downloadTask = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
+            // The file work is done here and not in a block of the main queue:
+            // URLSession deletes its file when this handler returns, so such a
+            // block comes too late and the update is not saved.
+            func fail(_ message: String) {
+                DispatchQueue.main.async { self?.showError(message) }
+            }
+            StatusWindowController.shared.hide()
+
+            if let error = error {
+                fail("Download failed: \(error.localizedDescription)")
+                return
+            }
+
+            if let problem = UpdateChecker.httpProblem(response) {
+                debugLog("Download failed: \(problem)")
+                fail("Download failed: \(problem)")
+                return
+            }
+
+            guard let tempURL = tempURL else {
+                fail("Download failed: No file received")
+                return
+            }
+
+            // Refuse to open anything that is not signed by the release
+            // certificate. A compromised release or a redirected
+            // download then fails closed instead of reaching the user.
+            if let problem = UpdateChecker.signatureProblem(at: tempURL) {
+                debugLog("Update rejected: \(problem)")
+                try? FileManager.default.removeItem(at: tempURL)
+                fail("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Download the update from the releases page instead.")
+                if let page = URL(string: release.htmlUrl) {
+                    NSWorkspace.shared.open(page)
+                }
+                return
+            }
+
+            // Move to Downloads folder
+            let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            let destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
+
+            do {
+                // Remove existing file if present
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.moveItem(at: tempURL, to: destURL)
+            } catch {
+                fail("Could not save update: \(error.localizedDescription)")
+                return
+            }
+            debugLog("Downloaded to: \(destURL.path)")
+
             DispatchQueue.main.async {
-                StatusWindowController.shared.hide()
+                // Open the DMG
+                NSWorkspace.shared.open(destURL)
 
-                if let error = error {
-                    self?.showError("Download failed: \(error.localizedDescription)")
-                    return
-                }
-
-                if let problem = UpdateChecker.httpProblem(response) {
-                    debugLog("Download failed: \(problem)")
-                    self?.showError("Download failed: \(problem)")
-                    return
-                }
-
-                guard let tempURL = tempURL else {
-                    self?.showError("Download failed: No file received")
-                    return
-                }
-
-                // Move to Downloads folder
-                let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-                let destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
-
-                do {
-                    // Remove existing file if present
-                    if FileManager.default.fileExists(atPath: destURL.path) {
-                        try FileManager.default.removeItem(at: destURL)
-                    }
-                    try FileManager.default.moveItem(at: tempURL, to: destURL)
-
-                    debugLog("Downloaded to: \(destURL.path)")
-
-                    // Refuse to open anything that is not signed by the release
-                    // certificate. A compromised release or a redirected
-                    // download then fails closed instead of reaching the user.
-                    if let problem = UpdateChecker.signatureProblem(at: destURL) {
-                        debugLog("Update rejected: \(problem)")
-                        try? FileManager.default.removeItem(at: destURL)
-                        self?.showError("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Download the update from the releases page instead.")
-                        if let page = URL(string: release.htmlUrl) {
-                            NSWorkspace.shared.open(page)
-                        }
-                        return
-                    }
-
-                    // Open the DMG
-                    NSWorkspace.shared.open(destURL)
-
-                    // Show instructions
-                    self?.showInstallInstructions()
-
-                } catch {
-                    self?.showError("Could not save update: \(error.localizedDescription)")
-                }
+                // Show instructions
+                self?.showInstallInstructions()
             }
         }
         downloadTask.resume()
