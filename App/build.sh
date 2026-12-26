@@ -18,7 +18,9 @@ BRIDGING_HEADER="Sources/BridgingHeader.h"
 
 echo "Building ${APP_NAME}..."
 
-# Create app bundle structure
+# Create app bundle structure. The app of an earlier build goes first, or a file
+# that is no longer part of the app stays in the bundle and gets into the DMG.
+rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS}"
 mkdir -p "${RESOURCES}"
 
