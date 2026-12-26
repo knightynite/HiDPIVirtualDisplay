@@ -858,7 +858,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if hasOrphanedVirtualDisplay() && !isCleanupRestart() {
             debugLog("Orphaned virtual displays detected from previous crash, restarting to clean up...")
             markCleanupRestart()
-            relaunchApp()
+            relaunchApp(planned: false)
             return
         }
 
@@ -1597,8 +1597,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private let kWasDisconnectedKey = "wasDisconnected"
+    /// Set for one start of the app: the app restarted itself, for example to change
+    /// the preset. The setting "Auto-Restore After Crash" is not about that.
+    private let kPlannedRestartKey = "restartWasPlanned"
 
-    func relaunchApp() {
+    func relaunchApp(planned: Bool = true) {
+        if planned { UserDefaults.standard.set(true, forKey: kPlannedRestartKey) }
         // Switching a preset (or cleaning up after a disconnect) restarts the app
         // so macOS reclaims the old virtual display object — CGVirtualDisplay only
         // frees on process exit. Coming back reliably needs BOTH mechanisms below,
@@ -1703,6 +1707,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func checkAndRestoreFromCrash() {
         let wasRunning = UserDefaults.standard.bool(forKey: kWasCrashKey)
         let autoRestore = UserDefaults.standard.bool(forKey: kAutoRestoreKey)
+            || UserDefaults.standard.bool(forKey: kPlannedRestartKey)
+        UserDefaults.standard.removeObject(forKey: kPlannedRestartKey)
 
         // Default to auto-restore enabled
         if UserDefaults.standard.object(forKey: kAutoRestoreKey) == nil {
@@ -2733,6 +2739,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // If a virtual display is already active, restart to switch cleanly
         if isActive || hasOrphanedVirtualDisplay() {
             debugLog("Active display exists, restarting to apply custom config cleanly...")
+            stopWaitingForMonitor()
             saveCurrentDisplayArrangement(force: true)
             isRestarting = true
             StatusWindowController.shared.show(message: "Switching preset...")
@@ -2755,6 +2762,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The user picked a preset, and the app restarts to apply it. A flag from an
+    /// earlier disconnect would make the new start wait for a display change. When
+    /// the monitor is not there, the new start sets the flag again.
+    func stopWaitingForMonitor() {
+        wasDisconnected = false
+        UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+    }
+
     @objc func applyPreset(_ sender: NSMenuItem) {
         guard let presetName = sender.representedObject as? String else { return }
         debugLog(">>> Applying preset: \(presetName)")
@@ -2773,6 +2788,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // and checkAndRestoreFromCrash() applies the new preset on relaunch.
         if isActive || hasOrphanedVirtualDisplay() {
             debugLog("Active display exists, saving new preset and restarting to switch cleanly...")
+            stopWaitingForMonitor()
             saveCurrentDisplayArrangement(force: true)
             isRestarting = true
             StatusWindowController.shared.show(message: "Switching preset...")
