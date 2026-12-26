@@ -537,16 +537,28 @@ class UpdateChecker {
         alert.addButton(withTitle: "Later")
         alert.addButton(withTitle: "Skip This Version")
 
-        let response = alert.runModal()
-        switch response {
-        case .alertFirstButtonReturn:
-            downloadUpdate(release: release)
-        case .alertThirdButtonReturn:
-            UserDefaults.standard.set(latestVersion, forKey: kSkippedVersionKey)
-            debugLog("User skipped version \(latestVersion)")
-        default:
-            break
+        present(alert) { [self] response in
+            switch response {
+            case .alertFirstButtonReturn:
+                downloadUpdate(release: release)
+            case .alertThirdButtonReturn:
+                UserDefaults.standard.set(latestVersion, forKey: kSkippedVersionKey)
+                debugLog("User skipped version \(latestVersion)")
+            default:
+                break
+            }
         }
+    }
+
+    /// Show an alert from a block of the run loop, not from a block of the main
+    /// dispatch queue. That queue starts no other block while one runs, so an
+    /// alert in such a block stopped it until the user answered. The saved
+    /// preset comes back through the main queue and had to wait too.
+    private func present(_ alert: NSAlert, then: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+            then(alert.runModal())
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func showUpToDateAlert() {
@@ -555,7 +567,7 @@ class UpdateChecker {
         alert.informativeText = "G9 Helper \(currentVersion) is the latest version."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 
     private func showError(_ message: String) {
@@ -564,7 +576,7 @@ class UpdateChecker {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 
     private func downloadUpdate(release: GitHubRelease) {
@@ -697,7 +709,7 @@ class UpdateChecker {
         alert.informativeText = "The update has been downloaded and opened.\n\n1. Drag the new G9 Helper to Applications\n2. Replace the existing version\n3. Relaunch G9 Helper"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
-        alert.runModal()
+        present(alert)
     }
 }
 
