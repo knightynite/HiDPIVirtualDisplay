@@ -8,6 +8,7 @@ import CoreGraphics
 import Security
 
 func debugLog(_ message: String) {
+    let message = shortSerials(message)
     NSLog("HiDPI: %@", message)
     // Also write to a file for easier debugging
     let logFile = "/tmp/g9helper.log"
@@ -26,6 +27,16 @@ func debugLog(_ message: String) {
             FileManager.default.createFile(atPath: logFile, contents: data)
         }
     }
+}
+
+/// Users post the log in public, and a serial number belongs to one monitor. In
+/// each display name in `text` (vendor_model_serial) this keeps only the last
+/// three digits of the serial number: 19501_29814_…123. A display without a
+/// serial number stays 19501_29814_0. debugLog() sends every line through this,
+/// so write a display there as displayFingerprint() does. The saved settings
+/// keep the full number.
+func shortSerials(_ text: String) -> String {
+    text.replacingOccurrences(of: "([0-9]+_[0-9]+_)[0-9]+([0-9]{3})", with: "$1…$2", options: .regularExpression)
 }
 
 // MARK: - Launch Agent Manager
@@ -659,7 +670,7 @@ class UpdateChecker {
                 fail("Could not save update: \(error.localizedDescription)")
                 return
             }
-            debugLog("Downloaded to: \(destURL.path)")
+            debugLog("Downloaded to the Downloads folder: \(dmgAsset.name)")
 
             DispatchQueue.main.async {
                 // Open the DMG
@@ -3683,7 +3694,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(vendor, forKey: kBoundMonitorVendorKey)
         UserDefaults.standard.set(model, forKey: kBoundMonitorModelKey)
         UserDefaults.standard.set(serial, forKey: kBoundMonitorSerialKey)
-        debugLog("Saved monitor fingerprint: vendor=\(vendor), model=\(model), serial=\(serial)")
+        debugLog("Saved monitor fingerprint: \(vendor)_\(model)_\(serial)")
     }
 
     /// True when `displayID` is the monitor the saved preset was applied to.
@@ -3739,11 +3750,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if displayMatchesSavedFingerprint(displayID) {
                 return true
             }
-            seen.append("(\(vendorID),\(CGDisplayModelNumber(displayID)),\(CGDisplaySerialNumber(displayID)))")
+            seen.append(displayFingerprint(displayID))
         }
 
         if !seen.isEmpty {
-            debugLog("Monitor mismatch: saved=(\(savedVendor),\(savedModel),\(savedSerial)) connected=\(seen.joined(separator: " ")) — skipping auto-apply")
+            debugLog("Monitor mismatch: saved=\(savedVendor)_\(savedModel)_\(savedSerial) connected=\(seen.joined(separator: " ")) — skipping auto-apply")
         }
         return false
     }
