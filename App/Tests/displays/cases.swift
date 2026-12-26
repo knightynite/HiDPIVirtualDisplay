@@ -100,9 +100,14 @@ func monitorCases() {
     } }
     scenario("one monitor: the mirror fails once after a dropout") { start([LAPTOP, G9], below, main: "laptop"); World.unplug("G9"); after(3); World.mirrorFailures = 1
         World.plug(G9); after(60); expectSetup("back", below, main: "laptop") }
-    for how in ["the G9 away 3 s", "without a dropout"] { scenario("one monitor: the mirror ends and never works again, \(how)") { start([LAPTOP, G9], below); World.mirrorFails = ["G9"]
-        if how == "without a dropout" { World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends") } else { World.unplug("G9"); after(3); World.plug(G9) }
-        after(3600); expect(World.mirrorAttempts <= 7, "\(World.mirrorAttempts) attempts"); expect(World.mirrored.isEmpty && World.app?.isActive == false, "the preset is still on") } }
+    scenario("one monitor: the mirror ends and never works again, the G9 away 3 s") { start([LAPTOP, G9], below); World.mirrorFails = ["G9"]; World.unplug("G9"); after(3); World.plug(G9)
+        after(3600); expect(World.mirrorAttempts <= 7, "\(World.mirrorAttempts) attempts"); expect(World.mirrored.isEmpty && World.app?.isActive == false, "the preset is still on") }
+    scenario("one monitor: macOS refuses the mirror for an hour, no dropout and no display change") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID, before = World.mirrorAttempts
+        World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); after(3600)
+        expect(World.mirrorAttempts - before <= 20, "\(World.mirrorAttempts - before) attempts"); World.mirrorFails = []; after(270); expectSetup("later", below); expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    scenario("one monitor: the virtual display is gone, the G9 stays") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID
+        World.displays.removeAll { $0.id == id }; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("macOS removes the virtual display"); after(45)
+        expectSetup("later", below); expect(World.app!.currentVirtualID != id, "the old virtual display") }
     scenario("one monitor: the mirror ends by itself") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); after(20)
         expectSetup("later", below); expect(World.app!.currentVirtualID == id, "a new virtual display") }
     scenario("one monitor: the mirror never works") { start([LAPTOP, G9], launch: false); World.mirrorFails = ["G9"]; World.startApp(); after(900)
@@ -260,9 +265,9 @@ func arrangementCases() {
         World.change("G9") { $0.sizeOfOtherApp = nil }; if told { World.notify("the show ends") }; after(60); expectSetup("after the show", below, main: "laptop") } }
     scenario("slide show: it starts 1 s after a display change") { start([LAPTOP, G9], below, main: "laptop"); World.notify("a change without an effect"); after(1); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }
         World.macOSLayout(); World.notify("the show starts"); after(600); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
-    for seconds in [30.0, 70, 600] { scenario("a game holds the monitor for \(seconds) s, and macOS refuses the mirror in that time") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
-        World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the game starts"); after(seconds); World.mirrorFails = []
-        World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60); expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } }
+    for size in [(1920, 1080), (3840, 1080)] { for seconds in [30.0, 70, 600, 3600] { scenario("a game holds the monitor at \(size.0)x\(size.1) for \(seconds) s, and macOS refuses the mirror in that time") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+        World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = size }; World.macOSLayout(); World.notify("the game starts"); after(seconds); World.mirrorFails = []
+        World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60); expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } } }
     scenario("slide show: a wake while it runs") { start([LAPTOP, G9], below, main: "laptop"); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(60)
         macWakes(); after(60); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
     scenario("small mode: another app sets the virtual display to 800x600") { start([LAPTOP, G9], below, main: "laptop"); World.change("virtual") { $0.width = 800; $0.height = 600 }; World.macOSLayout(); World.notify("800x600"); after(60)

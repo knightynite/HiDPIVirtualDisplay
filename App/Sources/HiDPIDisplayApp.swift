@@ -836,6 +836,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// not start. macOS often puts the mirror back by itself when the monitor
     /// returns, with places of its own for the other displays.
     private var monitorWasAway = false
+    private var looksWithoutMirror = 0   // 30-second looks in a row that found monitorWasAway
 
     func suppressArrangementSaving(for seconds: TimeInterval = 4.0) {
         suppressArrangementSaveUntil = Date().addingTimeInterval(seconds)
@@ -1108,16 +1109,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // follow in either case.
         if isActive && !screensAsleep {
             if monitorWasAway {
-                handleDisplayConfigurationChange()
-                // Still not in the mirror, and the monitor is there: a new virtual
-                // display can help, one more attempt with this one does not. While a
-                // game or a slide show has the monitor, the new one would fail too, and
-                // the third failure ends the preset. So the app only tries again then.
-                if monitorWasAway && !streamFallbackPending, let monitor = findExternalDisplay(),
-                   monitorHasNativePixels(monitor) { rebuildAfterFailedMirror() }
-                return
+                // A virtual display that is gone needs a new one. When it is there,
+                // another app has the monitor, for example a game or a slide show. A new
+                // one would fail too, and the third failure ends the preset. So the app
+                // only tries the mirror again: after 30 s, 1, 2 and 4 minutes, then each
+                // 4 minutes. The end of the other app is a display change, and the app
+                // tries at once then.
+                let virtualDisplayIsGone = !displayIsOnline(currentVirtualID)
+                looksWithoutMirror += 1
+                if virtualDisplayIsGone || [1, 2, 4].contains(looksWithoutMirror) || looksWithoutMirror % 8 == 0 {
+                    handleDisplayConfigurationChange()
+                    if virtualDisplayIsGone && monitorWasAway && !streamFallbackPending && findExternalDisplay() != nil {
+                        rebuildAfterFailedMirror()
+                    }
+                    return
+                }
+            } else {
+                looksWithoutMirror = 0
+                if arrangementRestorePending { scheduleArrangementRestore() }
             }
-            if arrangementRestorePending { scheduleArrangementRestore() }
         }
 
         // Skip if nothing changed since last check
@@ -1751,13 +1761,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(0, forKey: self.kMirrorFailureCountKey)  // Reset for reconnection
             self.cleanupAfterDisconnect()
         }
-    }
-
-    /// Out of the mirror, a desktop normally has all pixels of the monitor. Another
-    /// number of pixels comes from an app that has the monitor for itself.
-    func monitorHasNativePixels(_ monitor: CGDirectDisplayID) -> Bool {
-        guard let native = nativePixelSize(monitor), let mode = CGDisplayCopyDisplayMode(monitor) else { return true }
-        return mode.pixelWidth == Int(native.width)
     }
 
     /// Virtual display didn't survive the dropout — full restore. The setup counts

@@ -309,7 +309,7 @@ final class App {
     var boundPanelHasAdaptiveSync = false, boundPanelPinRate = 0.0, boundPanelNativeWidth = 0, boundPanelNativeHeight = 0
     var saveArrangementTimer: Timer?, suppressArrangementSaveUntil: Date = .distantPast
     var arrangementRestorePending = false, arrangementRestoreRequests = 0, arrangementWaitLogged = false
-    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false
+    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
     var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
     // The parts that this test does not look at.
