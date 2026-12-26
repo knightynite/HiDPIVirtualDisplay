@@ -131,7 +131,7 @@ final class Setup {
     // The notch menu bar option. See notch-menu-bar.sh.
     func notchMenuBarWanted() -> Bool { false }
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitorAfterWake|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'

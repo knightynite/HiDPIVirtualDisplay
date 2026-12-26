@@ -204,8 +204,10 @@ func CGDisplayScreenSize(_ id: UInt32) -> CGSize { CGSize(width: display(id)?.wi
 func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { display(id)?.mirrors ?? 0 }
 func CGDisplayBounds(_ id: UInt32) -> CGRect { World.bounds(id) }
 func CGMainDisplayID() -> UInt32 { World.visible.first { $0.x == 0 && $0.y == 0 }?.id ?? 0 }
-struct Mode { let width: Int, height: Int, refreshRate: Double }
-func DisplayMode(_ id: UInt32) -> Mode? { display(id).map { Mode(width: $0.width, height: $0.height, refreshRate: $0.rate) } }
+struct Mode { let width: Int, height: Int, pixelWidth: Int, refreshRate: Double }
+func DisplayMode(_ id: UInt32) -> Mode? {
+    display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width), refreshRate: $0.rate) }
+}
 func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -> Bool {
     guard let d = display(id), d.online else { return false }
     width = Int(d.native.width); height = Int(d.native.height)
@@ -291,6 +293,7 @@ final class VirtualDisplayManager {
         }
         return true
     }
+    func setPanelMode(_ id: UInt32, pointWidth: Int, pointHeight: Int, pixelWidth: Int, pixelHeight: Int, atRate: Double) -> Bool { display(id)?.online == true }
     func displayHasAdaptiveSync(_ id: UInt32) -> Bool { display(id)?.deepMirror ?? false }
     func reassertFixedMode(onDisplay: UInt32, atRate: Double) -> Bool { true }
     func displaySupportsHDR(_ id: UInt32) -> Bool { false }
@@ -308,6 +311,7 @@ final class App {
     var arrangementRestorePending = false, arrangementRestoreRequests = 0, arrangementWaitLogged = false
     var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
+    var panelOwnModeNote: (UInt32, Int, Int, Int, String)?
     // The parts that this test does not look at.
     var streamActive = false, streamFallbackPending = false, streamSavedPanelMode: Int?
     func streamWanted() -> Bool { false }
@@ -319,8 +323,7 @@ final class App {
     let monitorMenu = MonitorMenu()
     func rebuildMenu() {}
     func verifyBackingScale(externalID: UInt32, config: PresetConfig) {}
-    func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { false }
-    func applyPanelOwnMode(config: PresetConfig, externalID: UInt32) {}
+    func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { config.logicalWidth == 3840 && config.logicalHeight == 1080 }
     func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id)?.rate ?? 60 }
     func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { nativePixelSize(id) }

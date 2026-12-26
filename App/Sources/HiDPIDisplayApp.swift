@@ -1098,8 +1098,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if monitorWasAway {
                 handleDisplayConfigurationChange()
                 // Still not in the mirror, and the monitor is there: a new virtual
-                // display can help, one more attempt with this one does not.
-                if monitorWasAway && !streamFallbackPending && findRealPhysicalMonitor() != nil { rebuildAfterFailedMirror() }
+                // display can help, one more attempt with this one does not. While a
+                // game or a slide show has the monitor, the new one would fail too, and
+                // the third failure ends the preset. So the app only tries again then.
+                if monitorWasAway && !streamFallbackPending, let monitor = findExternalDisplay(),
+                   monitorHasNativePixels(monitor) { rebuildAfterFailedMirror() }
                 return
             }
             if arrangementRestorePending { scheduleArrangementRestore() }
@@ -1185,6 +1188,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isSettingUp = true
         setupGeneration += 1
         let generation = setupGeneration
+        // macOS can move the displays at a wake, and the changes of the next seconds
+        // are not looked at. So a restore comes before the next save.
+        if isActive { arrangementRestorePending = true }
 
         // Delay assessment to let the display system wake up, then decide the
         // LEAST destructive action. Destroying the virtual display evicts every
@@ -1221,14 +1227,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } else {
                 debugLog("Wake: no external monitor after \(attempt) attempts, leaving restore to reconnect handling")
-                isSettingUp = false
+                waitForMonitorAfterWake()
             }
             return
         }
 
         if !connectedMonitorMatchesSavedPreset() {
             debugLog("Wake: connected monitor doesn't match saved preset — skipping restore")
-            isSettingUp = false
+            waitForMonitorAfterWake()
             return
         }
 
@@ -1245,6 +1251,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         debugLog(">>> Wake: full rebuild required, restoring preset: \(preset)")
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
         restorePreset(preset)
+    }
+
+    /// The wake can have stopped a restore that was about to start. Then no preset is on,
+    /// and the reconnect handling needs this mark to bring it back with the monitor.
+    func waitForMonitorAfterWake() {
+        isSettingUp = false
+        if isActive { return }
+        wasDisconnected = true
+        UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
     }
 
     /// True if `displayID` is currently in the online display list.
@@ -1724,6 +1739,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(0, forKey: self.kMirrorFailureCountKey)  // Reset for reconnection
             self.cleanupAfterDisconnect()
         }
+    }
+
+    /// Out of the mirror, a desktop normally has all pixels of the monitor. Another
+    /// number of pixels comes from an app that has the monitor for itself.
+    func monitorHasNativePixels(_ monitor: CGDirectDisplayID) -> Bool {
+        guard let native = nativePixelSize(monitor), let mode = CGDisplayCopyDisplayMode(monitor) else { return true }
+        return mode.pixelWidth == Int(native.width)
     }
 
     /// Virtual display didn't survive the dropout — full restore. The setup counts
@@ -2579,6 +2601,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let others = displaysNextTo(anchorID)
         // With no second display there is nothing to save.
         guard let key = arrangementKey(anchorSize: anchorBounds.size, displays: others.map { $0.key }) else { return }
+        // Another display came or went, and the look at that change is still to come. It
+        // puts a known arrangement back. Until then, the places are those of macOS.
+        if isActive && currentVirtualID != 0 && key != lastArrangementKey {
+            debugLog("Arrangement: save skipped, another display came or went")
+            return
+        }
         var arrangements = savedArrangements()
         // Without a preset the monitor is the anchor, at the size that macOS picked.
         // It can have the size of a preset, and then the arrangement of the preset stays.
@@ -3231,6 +3259,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rate = getDisplayRefreshRate(externalID)
         let label = "\(config.logicalWidth)×\(config.logicalHeight)\(config.hiDPI ? " HiDPI" : "")"
         debugLog("Preset needs no virtual display, switching panel \(externalID) to its own \(label) mode at \(rate) Hz")
+        removeDisplayOfReplacedSetup()
         let ok = VirtualDisplayManager.shared().setPanelMode(
             externalID,
             pointWidth: Int(config.logicalWidth), pointHeight: Int(config.logicalHeight),
@@ -3239,7 +3268,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         isSettingUp = false
         isActive = false
-        currentVirtualID = 0
         currentPresetName = ""
         targetExternalDisplayID = 0
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
@@ -3310,6 +3338,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
+    /// A preset can be chosen while the setup of another one runs. That setup can have
+    /// made its virtual display already, and then nothing else takes it away.
+    func removeDisplayOfReplacedSetup() {
+        guard currentVirtualID != 0 else { return }
+        VirtualDisplayManager.shared().destroyVirtualDisplay(currentVirtualID)
+        currentVirtualID = 0
+    }
+
     func createVirtualDisplayAsync(config: PresetConfig, generation: Int) {
         guard generation == setupGeneration else {
             debugLog("Stale setup (create step) superseded, aborting")
@@ -3321,7 +3357,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         guard let externalID = findExternalDisplay() else {
             debugLog("ERROR: No external display found")
+            removeDisplayOfReplacedSetup()
             isSettingUp = false  // Clear setup flag so reconnect detection works
+            wasDisconnected = true  // The preset is saved, so the app waits for the monitor
+            UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
             StatusWindowController.shared.updateStatus("No external display found")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 StatusWindowController.shared.hide()

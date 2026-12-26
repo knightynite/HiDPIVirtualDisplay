@@ -5,7 +5,7 @@ let G9 = Display(id: 1, name: "G9", vendor: 0x4C2D, model: 0x7476, serial: 777, 
 let DELL = Display(id: 2, name: "Dell", vendor: 0x10AC, model: 0x4000, serial: 555)
 let LG = Display(id: 3, name: "LG", vendor: 0x1E6D, model: 0x5000, serial: 556, width: 1920, height: 1080)
 let LAPTOP = Display(id: 9, name: "laptop", vendor: 0x0610, model: 0xA05F, serial: 99, width: 1728, height: 1117, widthInMM: 340, builtIn: true)
-let preset = "g9-57-5120x1440", otherPreset = "g9-57-4389x1234", dellPreset = "4k-2560x1440"
+let preset = "g9-57-5120x1440", otherPreset = "g9-57-4389x1234", dellPreset = "4k-2560x1440", ownPreset = "g9-57-3840x1080"
 typealias Places = [String: (Int, Int)]
 
 var macOSBehaviour: () -> Void = {}
@@ -122,6 +122,21 @@ func monitorCases() {
     scenario("one monitor: Auto-Apply is off, a preset by hand with a left-over virtual display") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect"); World.app!.isActive = false; World.app!.currentVirtualID = 0
         World.app!.wasDisconnected = true; UserDefaults.standard.set(true, forKey: "wasDisconnected"); choose(otherPreset); after(60); expectSetup("on"); expect(World.starts == 2, "\(World.starts) starts") }
 
+    // A second choice while the setup of the first one runs.
+    for early in [1.0, 2, 3, 4, 4.4] { scenario("two choices: the mode of the monitor itself, \(early) s after a preset") { start([LAPTOP, G9]); World.app!.disableHiDPIAction(); after(60)
+        choose(preset); after(early); choose(ownPreset); after(120); expectIdle("later") } }
+    for early in [4.0, 5, 6] { scenario("two choices: the mode of the monitor itself, \(early) s after a start") { start([LAPTOP, G9]); World.app!.relaunchApp(); after(6 + early); choose(ownPreset); after(120); expectIdle("later") } }
+    for early in [2.0, 3, 4] { scenario("two choices: a second preset after \(early) s, and the monitor leaves 1 s later") { start([LAPTOP, G9], below); World.app!.disableHiDPIAction(); after(60)
+        choose(otherPreset); after(early); choose(preset); after(1); World.unplug("G9"); after(120); expectIdle("away"); World.plug(G9); after(60); expectSetup("back", below) } }
+    for away in [0.5, 1, 2, 3] { scenario("a preset by hand, the monitor leaves after \(away) s") { start([LAPTOP, G9], below); World.app!.disableHiDPIAction(); after(60)
+        choose(preset); after(away); World.unplug("G9"); after(60); expectIdle("away"); World.plug(G9); after(60); expectSetup("back", below) } }
+
+    // A wake stops a restore that is about to start.
+    for there in [0.5, 1, 2] { scenario("a wake: the app waits, the G9 is there for \(there) s and then away for 20 s") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); screensSleep(); after(600)
+        quietly { World.plug(G9) }; World.notify("the displays at the wake"); after(0.2); macWakes(); after(there); World.unplug("G9"); after(20); World.plug(G9); after(60); expectSetup("back", below) } }
+    scenario("a wake: the G9 returns, the Mac sleeps at once, and after the wake the G9 needs 20 s") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); World.plug(G9); after(1.5); screensSleep(); macWakes(); after(1)
+        World.unplug("G9"); after(20); World.plug(G9); after(60); expectSetup("back", below) }
+
     // A second external monitor.
     for gap in [3.0, 20] { scenario("two monitors: both away 60 s, the Dell first, the G9 \(gap) s later") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(60)
         World.plug(DELL); after(gap); World.plug(G9); after(60); expectSetup("back", left) } }
@@ -232,12 +247,22 @@ func arrangementCases() {
     scenario("places: in the mirror, the monitor has a size of its own") { var g9 = G9; g9.sizeInMirror = (3840, 1080); start([LAPTOP, g9], below, main: "laptop"); World.app!.relaunchApp(); after(60); expectSetup("after a restart", below, main: "laptop")
         World.arrange(["laptop": (0, -1117)], main: "laptop"); after(20); macWakes(); after(30); expectSetup("moved by the user, then a wake", ["laptop": (0, -1117)], main: "laptop") }
 
+    for late in [5.0, 12, 20, 30] { scenario("places: the Mac wakes, the G9 comes \(late) s later, and macOS puts the mirror back") { start([LAPTOP, G9], below, main: "laptop"); screensSleep(); after(5); quietly { World.unplug("G9") }
+        after(600); macWakes(); World.notify("the displays after the wake"); after(late); World.plug(G9, mirrorBack: true); after(60); expectSetup("back", below, main: "laptop") } }
+    scenario("places: a preset by hand 2 s after a wake in which macOS moved the displays") { start([LAPTOP, G9], below, main: "laptop"); screensSleep(); after(600); quietly { World.macOSLayout() }; macWakes(); after(2)
+        choose(otherPreset); after(60); choose(preset); after(60); expectSetup("later", below, main: "laptop") }
+    for away in [1.0, 1.5, 2, 3] { scenario("places: the Dell goes away for \(away) s") { let places: Places = ["laptop": (600, 1440), "Dell": (-2560, 300)]
+        start([LAPTOP, DELL, G9], places, main: "laptop"); World.unplug("Dell"); after(away); World.plug(DELL); after(60); expectSetup("back", places, main: "laptop") } }
+
     // Another app changes a mode.
     for told in [true, false] { scenario("slide show: 10 minutes at 1920x1080\(told ? "" : ", no notification at the end")") { start([LAPTOP, G9], below, main: "laptop")
         World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(600); expect(World.placements == 0 || World.placementsDuringOtherApp == 0, "placed")
         World.change("G9") { $0.sizeOfOtherApp = nil }; if told { World.notify("the show ends") }; after(60); expectSetup("after the show", below, main: "laptop") } }
     scenario("slide show: it starts 1 s after a display change") { start([LAPTOP, G9], below, main: "laptop"); World.notify("a change without an effect"); after(1); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }
         World.macOSLayout(); World.notify("the show starts"); after(600); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
+    for seconds in [30.0, 70, 600] { scenario("a game holds the monitor for \(seconds) s, and macOS refuses the mirror in that time") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+        World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the game starts"); after(seconds); World.mirrorFails = []
+        World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60); expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } }
     scenario("slide show: a wake while it runs") { start([LAPTOP, G9], below, main: "laptop"); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(60)
         macWakes(); after(60); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
     scenario("small mode: another app sets the virtual display to 800x600") { start([LAPTOP, G9], below, main: "laptop"); World.change("virtual") { $0.width = 800; $0.height = 600 }; World.macOSLayout(); World.notify("800x600"); after(60)
