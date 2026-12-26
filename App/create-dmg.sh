@@ -12,7 +12,7 @@ APP_NAME="G9 Helper"
 DMG_NAME="G9.Helper"
 BUILD_DIR="build"
 DMG_DIR="${BUILD_DIR}/dmg"
-VERSION="1.3.0"
+VERSION="1.3.1"
 
 # The README, the site and the Homebrew cask link to this file name.
 DMG_FILE="${BUILD_DIR}/${DMG_NAME}-v${VERSION}.dmg"
@@ -89,7 +89,7 @@ ln -s /Applications "${DMG_DIR}/Applications"
 
 # Create README
 cat > "${DMG_DIR}/README.txt" << 'EOF'
-G9 Helper v1.3.0 - Free Software
+G9 Helper v1.3.1 - Free Software
 
 Unlock crisp HiDPI (Retina) scaling on Samsung Odyssey G9
 and other large monitors.
@@ -106,7 +106,9 @@ USAGE
 4. Wait a few seconds for configuration
 
 UPDATE
-1. Click the menu bar icon and select "Quit"
+1. If a message of the app is open, close it with OK or Later. Then click
+   the menu bar icon and select "Quit". If the old version opens again,
+   quit it one more time
 2. Drag the new app to the Applications folder and replace the old one
 3. Launch it and choose your preset again
 
@@ -115,9 +117,7 @@ For automatic startup and crash recovery, click the menu bar icon
 and turn on Settings > Start at Login. It works from the next login.
 
 UNINSTALL
-1. Click the menu bar icon and turn off Settings > Start at Login.
-   If the app closes, open it again and repeat this step until the
-   check mark is gone.
+1. Click the menu bar icon and turn off Settings > Start at Login
 2. Click the menu bar icon and select "Quit"
 3. Drag the app from Applications to Trash
 
