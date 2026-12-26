@@ -595,6 +595,7 @@ class UpdateChecker {
             return
         }
 
+        let releasesPage = "github.com/\(repoOwner)/\(repoName)/releases"
         let downloadTask = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
             // The file work is done here and not in a block of the main queue:
             // URLSession deletes its file when this handler returns, so such a
@@ -623,13 +624,12 @@ class UpdateChecker {
             // Refuse to open anything that is not signed by the release
             // certificate. A compromised release or a redirected
             // download then fails closed instead of reaching the user.
+            // The app does not open the releases page here, because the page
+            // offers the same file.
             if let problem = UpdateChecker.signatureProblem(at: tempURL) {
                 debugLog("Update rejected: \(problem)")
                 try? FileManager.default.removeItem(at: tempURL)
-                fail("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Download the update from the releases page instead.")
-                if let page = URL(string: release.htmlUrl) {
-                    NSWorkspace.shared.open(page)
-                }
+                fail("The downloaded file is not signed by the G9 Helper release certificate (\(problem)). It was deleted and not opened. Try again later. You can open the releases page yourself (\(releasesPage)), but it can have the same file.")
                 return
             }
 
