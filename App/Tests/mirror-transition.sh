@@ -134,7 +134,7 @@ final class Setup {
     var monitorIsCaptured = false
     func anotherAppHoldsTheMonitor() -> Bool { monitorIsCaptured }
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitorAfterWake|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
 cat <<'SWIFT'

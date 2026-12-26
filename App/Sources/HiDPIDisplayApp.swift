@@ -1250,14 +1250,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } else {
                 debugLog("Wake: no external monitor after \(attempt) attempts, leaving restore to reconnect handling")
-                waitForMonitorAfterWake()
+                waitForMonitor()
             }
             return
         }
 
         if !connectedMonitorMatchesSavedPreset() {
             debugLog("Wake: connected monitor doesn't match saved preset — skipping restore")
-            waitForMonitorAfterWake()
+            waitForMonitor()
             return
         }
 
@@ -1285,7 +1285,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The wake can have stopped a restore that was about to start. Then no preset is on,
     /// and the reconnect handling needs this mark to bring it back with the monitor.
-    func waitForMonitorAfterWake() {
+    func waitForMonitor() {
         isSettingUp = false
         // With Auto-Apply off nothing waits for the monitor, and the mark would only stop
         // the restore at the next start of the app.
@@ -1785,7 +1785,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Some games in full screen capture the display. macOS refuses the mirror until
     /// they end, also for a new virtual display, and the third failure of a setup ends
-    /// the preset. So the app must not rebuild then. The 30-second look tries again.
+    /// the preset. So the app must not start a setup then. The end of the game is a
+    /// display change, and the app looks again at that. The 30-second look does too.
     func anotherAppHoldsTheMonitor() -> Bool {
         [findExternalDisplay() ?? 0, currentVirtualID].contains { $0 != 0 && VDMDisplayIsCaptured($0) }
     }
@@ -2035,6 +2036,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // calling us — clear it or disconnect/reconnect handling stays
             // disabled until the next app restart.
             isSettingUp = false
+            return
+        }
+
+        if anotherAppHoldsTheMonitor() {
+            debugLog("Another app holds the monitor, no restore now")
+            // A try during the game was no failure of this Mac, so it does not count.
+            UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
+            waitForMonitor()
             return
         }
 
@@ -3363,6 +3372,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int) {
         guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
               CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
+        if anotherAppHoldsTheMonitor() {
+            debugLog("Another app holds the monitor, the mirror waits for it")
+            monitorWasAway = true
+            return
+        }
         debugLog("ERROR: mirror \(virtualID) -> \(externalID) is not attached after setup, undoing")
         stopStream(restorePanel: true)
         let manager = VirtualDisplayManager.shared()

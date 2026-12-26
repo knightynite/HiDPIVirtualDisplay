@@ -119,6 +119,24 @@ func monitorCases() {
                 if how.contains("goes away") { after(5); World.displays.removeAll { $0.id == id }; World.notify("the virtual display goes away") }
                 after(seconds); World.change("G9") { $0.captured = false; $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60)
                 expectSetup("after the game", below, main: "laptop"); if !how.contains("goes away") { expect(World.app!.currentVirtualID == id, "a new virtual display") } } } } }
+    // The preset is off when the game starts, or goes off in that time. It must come back after the game.
+    for seconds in [30.0, 100, 3600] {
+        for how in ["the app starts", "the app starts, and the Mac sleeps and wakes", "the G9 leaves for 40 s", "the user picks another preset", "the user picks the same preset"] {
+            scenario("a game captures the monitor for \(Int(seconds)) s, and \(how) in that time") { start([LAPTOP, G9], below, main: "laptop"); let other = how.contains("another preset")
+                func game(_ on: Bool) { World.change("G9") { $0.captured = on; if on { $0.mirrors = 0 } }; World.macOSLayout(); World.notify("the game \(on ? "starts" : "ends")") }
+                if how.hasPrefix("the app starts") { World.app!.applicationWillTerminate(Notification(name: Notification.Name("end"))); World.endApp(); after(5); World.change("G9") { $0.captured = true }; World.startApp(); after(10) } else { game(true); after(10) }
+                if how.contains("sleeps") { screensSleep(); after(60); macWakes() }
+                if how.contains("leaves") { World.unplug("G9"); after(40); World.plug(G9); World.change("G9") { $0.captured = true }; after(1) }
+                if how.contains("picks") { choose(other ? otherPreset : preset); after(10) }
+                let attempts = World.mirrorAttempts; after(seconds); expect(World.mirrorAttempts - attempts <= 3 + Int(seconds / 200), "\(World.mirrorAttempts - attempts) attempts in \(Int(seconds)) s"); game(false); after(60)
+                if other { expectSetup("after the game") } else { expectSetup("after the game", below, main: "laptop") }
+                expect(UserDefaults.standard.string(forKey: "lastActivePreset") == (other ? otherPreset : preset), "the saved preset is \(UserDefaults.standard.string(forKey: "lastActivePreset") ?? "gone")") } } }
+    scenario("a game captures the monitor, the user picks a preset in that time, and macOS refuses 2 mirrors after the game") { start([LAPTOP, G9], below, main: "laptop")
+        World.change("G9") { $0.captured = true; $0.mirrors = 0 }; World.notify("the game starts"); after(5); choose(preset); after(30); World.mirrorFailures = 2
+        World.change("G9") { $0.captured = false }; World.notify("the game ends"); after(60); expectSetup("after the game", below, main: "laptop") }
+    scenario("a game captures the monitor, the app starts in that time, and Auto-Apply on Reconnect is off") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
+        func restart() { World.app!.applicationWillTerminate(Notification(name: Notification.Name("end"))); World.endApp(); after(5); World.startApp() }
+        World.change("G9") { $0.captured = true; $0.mirrors = 0 }; restart(); after(60); expectIdle("in the game"); World.change("G9") { $0.captured = false }; World.notify("the game ends"); after(60); restart(); after(60); expectSetup("after the game and a new start") }
     for seconds in [30.0, 300] { for how in ["", ", the monitor leaves for 5 s in that time", ", the Mac sleeps and wakes in that time"] {
         scenario("a game captures the virtual display with another size for \(Int(seconds)) s\(how)") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
             func size(_ width: Int, _ height: Int, captured: Bool) { let i = World.index(id)!; World.displays[i].width = width; World.displays[i].height = height; World.displays[i].captured = captured; World.macOSLayout() }
