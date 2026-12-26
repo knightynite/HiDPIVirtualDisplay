@@ -495,6 +495,7 @@ currentMode = TestDisplayMode(width: 800, height: 600, pixelWidth: 1600, pixelHe
 let refused = lines { app.ensureVirtualDisplayMode() }
 check(refused.contains("set to 5120x1440: failed (1004)") && DispatchQueue.pending.count == 1, "refused: the log says '\(refused)', \(DispatchQueue.pending.count) looks wait")
 for look in 1...3 {
+    app.virtualModeFixTimes = []   // an attempt would be possible
     let text = lines { if !DispatchQueue.pending.isEmpty { DispatchQueue.pending.removeFirst()() } }
     check(text.isEmpty && DispatchQueue.pending.count == 1 && currentMode?.width == 800, "refused, look \(look): the log says '\(text)', \(DispatchQueue.pending.count) looks wait")
 }
@@ -502,6 +503,15 @@ captured = false
 app.virtualModeFixTimes = []   // the first attempt was more than a minute ago
 let after = lines { if !DispatchQueue.pending.isEmpty { DispatchQueue.pending.removeFirst()() } }
 check(after.contains("set to 5120x1440: ok") && currentMode?.width == 5120 && DispatchQueue.pending.isEmpty, "after that app: the log says '\(after)', the mode is \(currentMode!)")
+
+// The end of that app is a display change now. The refused attempts just before it are no reason to wait.
+currentMode = TestDisplayMode(width: 800, height: 600, pixelWidth: 1600, pixelHeight: 1200)
+(app.virtualModeFixTimes, captured) = ([], true)
+for _ in 1...6 { app.ensureVirtualDisplayMode() }
+captured = false
+let atOnce = lines { app.ensureVirtualDisplayMode() }
+check(atOnce.contains("set to 5120x1440: ok") && currentMode?.width == 5120, "at the end of that app: the log says '\(atOnce)', the mode is \(currentMode!)")
+check(app.virtualModeFixTimes.count == 1, "\(app.virtualModeFixTimes.count) attempts count")
 
 print("\(failures) failures in \(checks) checks of the rule, the option and the mode in the app")
 exit(failures == 0 ? 0 : 1)

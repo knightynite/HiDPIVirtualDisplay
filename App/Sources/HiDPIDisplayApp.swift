@@ -784,6 +784,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var boundPanelNativeHeight = 0
     private let monitorMenu = MonitorMenuController()
     private weak var monitorControlsItem: NSMenuItem?
+    private weak var otherAppItem: NSMenuItem?
+    var presetWaitsForOtherApp = false, looksWithoutMonitor = 0
+    var pickedMonitor: CGDirectDisplayID?   // the one that was there when the user picked the preset
 
     // State persistence keys
     private let kLastPresetKey = "lastActivePreset"
@@ -1104,6 +1107,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Don't trigger cleanup during setup or pending restart
         if isSettingUp || isRestarting { return }
 
+        if lookForWaitingPreset() { return }
+
         // Backstop for a stream that ended with the screens asleep: awake, and the
         // mirror is still not back.
         if streamFallbackPending && !screensAsleep { scheduleStreamFallbackLook() }
@@ -1252,6 +1257,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         guard findRealPhysicalMonitor(verbose: attempt == 1) != nil else {
+            endMirrorOnOtherDisplays()
             if attempt < 5 {
                 debugLog("Wake: external monitor not enumerated yet (attempt \(attempt)/5), retrying in 2s")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -1451,8 +1457,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let result = CGCompleteDisplayConfiguration(configRef, .forSession)
         debugLog("Virtual display \(currentVirtualID) was at \(was), set to \(width)x\(height): \(result == .success ? "ok" : "failed (\(result.rawValue))")")
         // macOS refuses this while another app has captured a display. The end of that
-        // app is not always a display change.
-        if result != .success { lookAtVirtualModeAgain(after: 30) }
+        // app is not always a display change. When it is one, the next attempt must not
+        // wait, so an attempt that changed nothing does not count.
+        if result != .success {
+            if anotherAppHoldsADisplay() { virtualModeFixTimes.removeLast() }
+            lookAtVirtualModeAgain(after: 30)
+        }
         return result == .success
     }
 
@@ -1767,7 +1777,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// gone across several checks before cleaning up. If it comes back, just
     /// repair the mirror in place.
     func scheduleDisconnectConfirmation() {
-        if disconnectConfirmationPending || isSettingUp || isRestarting { return }
+        if isSettingUp || isRestarting { return }
+        endMirrorOnOtherDisplays()
+        if disconnectConfirmationPending { return }
         if screensAsleep {
             debugLog("Monitor gone but screens are asleep — not a disconnect, deferring")
             return
@@ -1775,6 +1787,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         disconnectConfirmationPending = true
         debugLog("Disconnect suspected — re-checking for \(3 * 4)s before tearing down")
         confirmDisconnect(attempt: 1)
+    }
+
+    /// The monitor is away, and another display has its mirror. Versions before 1.3.1 could
+    /// put it there. macOS remembers that and does it again by itself each time the monitor
+    /// is away (measured on macOS 27.2.1). After this, macOS remembers the new state.
+    func endMirrorOnOtherDisplays() {
+        guard currentVirtualID != 0, !screensAsleep else { return }
+        var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
+        var displayCount: UInt32 = 0
+        CGGetOnlineDisplayList(32, &displayList, &displayCount)
+        // "unkn" (0x756E6B6E) can be the monitor, before macOS has read its identity.
+        for display in displayList[0..<Int(displayCount)]
+        where CGDisplayMirrorsDisplay(display) == currentVirtualID && display != targetExternalDisplayID
+            && CGDisplayIsBuiltin(display) == 0 && CGDisplayVendorNumber(display) != 0x756E6B6E {
+            let ended = VirtualDisplayManager.shared().stopMirroring(forDisplay: display)
+            debugLog("The monitor is away and display \(display) has its mirror, mirror ended: \(ended)")
+        }
     }
 
     private func confirmDisconnect(attempt: Int) {
@@ -1827,16 +1856,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func restoreAfterOtherApp() {
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
         waitForMonitor()
-        if UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) { return }
-        // With Auto-Apply off, nothing else looks for the preset again.
-        guard let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return }
-        let generation = setupGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
-            guard let self = self, generation == self.setupGeneration, !self.isActive,
-                  UserDefaults.standard.string(forKey: self.kLastPresetKey) == preset,
-                  self.connectedMonitorMatchesSavedPreset() else { return }
-            if self.screensAsleep { self.restoreAfterOtherApp() } else { self.restorePreset(preset) }
+        presetWaitsForOtherApp = true
+        looksWithoutMonitor = 0
+    }
+
+    /// The 30-second look at a preset that waits for another app. The user started it, so
+    /// it comes back with Auto-Apply off too. True when this look tried it.
+    func lookForWaitingPreset() -> Bool {
+        guard presetWaitsForOtherApp, !isActive, !screensAsleep,
+              let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return false }
+        if connectedMonitorMatchesSavedPreset() {
+            stopWaitingForMonitor()
+            restorePreset(preset)
+            return true
         }
+        // A dark monitor can leave the display list, and after a wake it needs some seconds.
+        // When it is missing for longer, it was disconnected, and its return is a reconnect.
+        looksWithoutMonitor += 1
+        if looksWithoutMonitor > 2 { presetWaitsForOtherApp = false }
+        return false
+    }
+
+    /// The monitor is without its preset, because another app holds a display.
+    func waitsForOtherApp() -> Bool {
+        return (isActive ? !monitorShowsVirtualDisplay() : presetWaitsForOtherApp) && anotherAppHoldsADisplay()
     }
 
     /// Virtual display didn't survive the dropout — full restore. The setup counts
@@ -1903,9 +1946,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         //  * Drag-installed with no agent (or the Start-at-Login plist is written
         //    but not yet loaded, before the next login) a non-zero exit relaunches
         //    nothing, so a detached helper reopens the bundle. It waits for this
-        //    process to fully exit, pauses past the agent's ThrottleInterval, then
-        //    reopens ONLY if nothing came back on its own — so it never spawns a
-        //    duplicate alongside a launchd relaunch.
+        //    process to fully exit, looks for a new one for 5 seconds, past the
+        //    agent's ThrottleInterval, then reopens ONLY if nothing came back on its
+        //    own — so it never spawns a duplicate alongside a launchd relaunch. It
+        //    ends when it sees the new one, so a Quit in these seconds holds.
         //
         // The helper waits on this process by its ID. `pgrep` leaves out its own
         // ancestors, and this process is one of them, so a `pgrep` wait ended at
@@ -1918,7 +1962,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         task.launchPath = "/bin/sh"
         // The bundle path and the process ID are passed as $0 and $1, not spliced
         // into the script, so a path with shell syntax cannot change the script.
-        task.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 120 ]; do /bin/sleep 0.5; i=$((i+1)); done; /bin/sleep 5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null || /usr/bin/open \"$0\"", bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
+        task.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 120 ]; do /bin/sleep 0.5; i=$((i+1)); done; i=0; while [ $i -lt 10 ]; do /bin/sleep 0.5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null && exit 0; i=$((i+1)); done; /usr/bin/open \"$0\"", bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
         task.launch()
 
         // Run the same teardown applicationWillTerminate would (exit() bypasses
@@ -2104,6 +2148,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Mark that we're setting up (don't trigger cleanup during setup)
         isSettingUp = true
         setupGeneration += 1
+        pickedMonitor = nil
         let generation = setupGeneration
 
         StatusWindowController.shared.show(message: "Restoring display configuration...")
@@ -2146,6 +2191,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func clearSavedPreset() {
         UserDefaults.standard.removeObject(forKey: kLastPresetKey)
         UserDefaults.standard.set(false, forKey: kWasCrashKey)
+        presetWaitsForOtherApp = false
         debugLog("Cleared saved preset")
     }
 
@@ -2235,6 +2281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let statusItem = NSMenuItem(title: "Active: \(currentPresetName)", action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
             menu.addItem(statusItem)
+            addOtherAppItem(to: menu)
             menu.addItem(NSMenuItem.separator())
 
             let disableItem = NSMenuItem(title: "Disable HiDPI", action: #selector(disableHiDPIAction), keyEquivalent: "")
@@ -2245,6 +2292,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let statusItem = NSMenuItem(title: panelOwnModeStatus() ?? "No HiDPI active", action: nil, keyEquivalent: "")
             statusItem.isEnabled = false
             menu.addItem(statusItem)
+            addOtherAppItem(to: menu)
             menu.addItem(NSMenuItem.separator())
         }
 
@@ -2448,10 +2496,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem?.menu = menu
     }
 
-    /// The monitor can change between two rebuilds of the menu, so the
-    /// Monitor Controls row is checked again each time the menu opens.
+    /// The reason why the preset is not on the monitor. A window with a message would take
+    /// the user out of the game, so only the menu says it.
+    private func addOtherAppItem(to menu: NSMenu) {
+        let item = NSMenuItem(title: "Waiting for an app in full screen", action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.isHidden = !waitsForOtherApp()
+        menu.addItem(item)
+        otherAppItem = item
+    }
+
+    /// The monitor can change between two rebuilds of the menu, and so can the other
+    /// apps. So these rows are checked again each time the menu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
         monitorControlsItem?.isHidden = !g9IsPresent()
+        otherAppItem?.isHidden = !waitsForOtherApp()
     }
 
     /// True when the monitor is a Samsung G9. It writes nothing to the log,
@@ -2683,6 +2742,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Displays leave the list one after the other when the screens go to sleep.
         if screensAsleep { return }
+        // A game can set another size on the display that it has captured. macOS then
+        // moves the others, until the game ends. That end is not always a display change.
+        if anotherAppHoldsADisplay() {
+            debugLog("Arrangement: save skipped, another app holds a display")
+            scheduleSaveDisplayArrangement(after: 30)
+            return
+        }
         // While a restore waits, the displays are in a temporary layout of macOS or
         // of another app. That layout is not the arrangement of the user.
         if arrangementRestorePending {
@@ -2770,9 +2836,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         debugLog("Arrangement: saved \(others.count) other display(s) for \(Int(anchorBounds.width))x\(Int(anchorBounds.height)), main display \(mainIsAnchor ? "is the anchor" : "\(currentMainID)")")
     }
 
-    func scheduleSaveDisplayArrangement() {
+    func scheduleSaveDisplayArrangement(after seconds: TimeInterval = 1.5) {
         saveArrangementTimer?.invalidate()
-        saveArrangementTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+        saveArrangementTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
             self?.saveCurrentDisplayArrangement()
         }
     }
@@ -3139,6 +3205,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         saveCurrentDisplayArrangement()
         isSettingUp = true
         setupGeneration += 1
+        pickedMonitor = findExternalDisplay()
         let generation = setupGeneration
         StatusWindowController.shared.show(message: "Preparing display configuration...")
 
@@ -3196,6 +3263,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Save the preset for crash recovery
         saveCurrentPreset(presetName)
+        pickedMonitor = findExternalDisplay()
 
         // Schedule creation after a delay using DispatchQueue instead of Timer
         // This gives us better control over autorelease pool behavior
@@ -3494,6 +3562,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             debugLog("Stale setup (create step) superseded, aborting")
             return
         }
+        presetWaitsForOtherApp = false   // this setup finds out if it has to wait
         debugLog("Applying preset \(config.name): \(config.logicalWidth)x\(config.logicalHeight) on \(config.width)x\(config.height) pixels")
 
         StatusWindowController.shared.updateStatus("Detecting external display...")
@@ -3688,6 +3757,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if refusedForOtherApp {
                 debugLog("Another app holds a display, the preset waits for it")
                 StatusWindowController.shared.updateStatus("Waiting for an app in full screen...")
+                // The user can have picked the preset for another monitor than the saved one.
+                // "unkn" (0x756E6B6E): macOS has not read the identity of the monitor yet.
+                if externalID == pickedMonitor && displayIsOnline(externalID)
+                    && CGDisplayVendorNumber(externalID) != 0x756E6B6E {
+                    saveMonitorFingerprint(externalID)
+                }
                 restoreAfterOtherApp()
             } else if failCount < maxMirrorRetries && UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) {
                 // Allow retry — set wasDisconnected so periodic check will auto-apply

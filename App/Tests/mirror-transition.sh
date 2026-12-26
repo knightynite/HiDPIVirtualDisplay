@@ -62,6 +62,7 @@ func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { mirrorSource }
 final class Setup {
     var setupGeneration = 0, currentVirtualID: UInt32 = 0, targetExternalDisplayID: UInt32 = 0
     var isActive = false, isRestarting = false, isSettingUp = false, wasDisconnected = false
+    var pickedMonitor: UInt32?, presetWaitsForOtherApp = false
     var currentPresetName = ""
     let kMirrorFailureCountKey = "failures", kWasDisconnectedKey = "disconnected", maxMirrorRetries = 3
     let kAutoApplyOnConnectKey = "auto", kLastPresetKey = "preset"
@@ -136,6 +137,7 @@ final class Setup {
     var monitorIsCaptured = false
     func anotherAppHoldsADisplay() -> Bool { monitorIsCaptured }
     func restoreAfterOtherApp() { waitForMonitor() }
+    func endMirrorOnOtherDisplays() {}
 SWIFT
 sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'

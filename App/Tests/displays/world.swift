@@ -108,6 +108,8 @@ enum World {
     static var starts = 0
     static var mirrorCalls: [(time: Double, name: String)] = [], mirrorAttempts = 0
     static var placementsDuringOtherApp = 0, placementsAsleep = 0, placements = 0, overlaps: [String] = []
+    static var oldMirror: String?                // macOS remembers a mirror on this display for the time without the G9 (measured on macOS 27.2.1)
+    static var mirrorsEnded: [String] = []       // by the app
     // The layout that macOS picks when the set of displays changes. It is not the user's.
     static var macOSLayout: () -> Void = defaultLayout
 
@@ -115,6 +117,7 @@ enum World {
         displays = []; app = nil; nextVirtualID = 100; notifications = [0.1]; virtualDisplaysEndAtOnce = true
         mirrorFails = []; mirrorFailures = 0; refusalsAreChanges = false; modeCorrectionWorks = true; starts = 0; mirrorCalls = []; mirrorAttempts = 0
         placementsDuringOtherApp = 0; placementsAsleep = 0; placements = 0; overlaps = []; macOSLayout = defaultLayout
+        oldMirror = nil; mirrorsEnded = []
         logLines = []
         Clock.events = []; Clock.process += 1
     }
@@ -150,6 +153,7 @@ enum World {
         var d = d
         d.online = true
         d.mirrors = mirrorBack ? named("virtual")?.id ?? 0 : 0
+        if d.name == "G9", let name = oldMirror { change(name) { $0.mirrors = 0 } }     // macOS remembers each set of displays for itself
         if let i = index(d.id) { displays[i] = d } else { displays.append(d) }
         macOSLayout()
         notify("+ \(d.name)\(mirrorBack ? ", macOS puts the mirror back" : "")")
@@ -158,6 +162,14 @@ enum World {
         displays.removeAll { names.contains($0.name) }
         macOSLayout()
         notify("- \(names.joined(separator: ", "))")
+        Clock.after(0.2, process: 0) { repeatOldMirror() }
+    }
+    static func repeatOldMirror() {
+        guard let name = oldMirror, let i = displays.firstIndex(where: { $0.name == name && $0.online && $0.mirrors == 0 }),
+              let v = named("virtual"), !displays.contains(where: { $0.vendor == 0x4C2D }) else { return }
+        displays[i].mirrors = v.id
+        macOSLayout()
+        notify("macOS puts the mirror on \(name), as with an older version")
     }
     /// The user drags displays: places from the virtual display (or the monitor), and the main display.
     static func arrange(_ places: [String: (Int, Int)], main: String) {
@@ -262,6 +274,16 @@ final class VirtualDisplayManager {
         }
         if changed { World.notify("the app ends the mirror") }
     }
+    /// macOS remembers the new state for these displays.
+    func stopMirroring(forDisplay id: UInt32) -> Bool {
+        guard !World.someCaptured, let i = World.index(id), World.displays[i].mirrors != 0 else { return false }
+        World.displays[i].mirrors = 0
+        World.mirrorsEnded.append(World.displays[i].name)
+        if World.displays[i].name == World.oldMirror && !World.displays.contains(where: { $0.vendor == 0x4C2D }) { World.oldMirror = nil }
+        World.macOSLayout()
+        World.notify("the app ends the mirror of \(World.displays[i].name)")
+        return true
+    }
     func destroyAllVirtualDisplays() { for d in World.displays where d.vendor == 0x1234 { destroyVirtualDisplay(d.id) } }
     func destroyVirtualDisplay(_ id: UInt32) {
         guard World.virtualDisplaysEndAtOnce, World.index(id) != nil else { return }
@@ -320,6 +342,7 @@ final class App {
     var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0, mirrorRefusals: [Date] = []
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
     var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
+    var presetWaitsForOtherApp = false, looksWithoutMonitor = 0, pickedMonitor: UInt32?
     // The parts that this test does not look at.
     var streamActive = false, streamFallbackPending = false, streamSavedPanelMode: Int?
     func streamWanted() -> Bool { false }
