@@ -818,6 +818,27 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // wake/display-change handlers repair the mirror when the screens return.
     private var screensAsleep = false
 
+    /// True when the process runs from another program file than this one. After an update the old
+    /// version can still run, and its file is in the Trash or gone.
+    private func runsFromAnotherFile(_ pid: pid_t) -> Bool {
+        var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        // Without a path, the file is deleted (ENOENT) or the process ended just now (ESRCH).
+        guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return errno == ENOENT }
+        var theirs = stat(), ours = stat()
+        guard let ourPath = Bundle.main.executablePath, stat(ourPath, &ours) == 0 else { return false }
+        return stat(path, &theirs) != 0 || theirs.st_dev != ours.st_dev || theirs.st_ino != ours.st_ino
+    }
+
+    /// The user opened this copy, and it is about to close. Without a message it only seems to do nothing.
+    private func showAnotherCopyRuns() {
+        let alert = NSAlert()
+        alert.messageText = "Another G9 Helper Is Running"
+        alert.informativeText = "This copy closes now. After an update, the other one is the old version.\n\n1. Choose Quit in the G9 Helper menu.\n2. Open G9 Helper again and choose your preset."
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Single-instance guard: launchd RunAtLoad plus a manual open (or a
         // relaunch race) can start a second copy, and two instances fight over
@@ -829,6 +850,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
             if !others.isEmpty {
                 debugLog("Another instance is already running (pid \(others[0].processIdentifier)) — exiting")
+                if runsFromAnotherFile(others[0].processIdentifier) { showAnotherCopyRuns() }
                 exit(0)
             }
         }
