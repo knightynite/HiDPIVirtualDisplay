@@ -245,6 +245,7 @@ struct MonitorContext { static let g9ProductIDs: Set<UInt32> = [0x7476, 0x747A, 
 final class VirtualDisplayManager {
     static let instance = VirtualDisplayManager()
     static func shared() -> VirtualDisplayManager { instance }
+    var notchMenuBarEnabled = false, notchFailure: String?
     func resetAllMirroring() {
         var changed = false
         for i in World.displays.indices where World.displays[i].mirrors != 0 {

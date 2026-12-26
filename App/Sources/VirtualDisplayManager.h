@@ -32,6 +32,23 @@ BOOL VDMDisplayModeIsVRR(CGDirectDisplayID displayID, CGDisplayModeRef _Nullable
 /// Currently active virtual display ID (or kCGNullDirectDisplay if none)
 @property (nonatomic, readonly) CGDirectDisplayID currentDisplayID;
 
+/// The notch menu bar option (experimental). When YES, the create method with
+/// `matchingDisplay` makes a virtual display that macOS treats as a MacBook screen
+/// with a notch, which has a tall menu bar. It uses private SkyLight classes. When
+/// a step fails, the method makes the normal display.
+@property (nonatomic, assign) BOOL notchMenuBarEnabled;
+
+/// Whether this is macOS 15 or later with the private classes and methods for the
+/// notch display.
++ (BOOL)notchMenuBarAvailable;
+
+/// YES while the notch display is the current virtual display.
+@property (nonatomic, readonly) BOOL notchDisplayInUse;
+
+/// Why the last create made the normal display although `notchMenuBarEnabled` was
+/// YES. Nil in all other cases.
+@property (nonatomic, readonly, copy, nullable) NSString *notchFailure;
+
 /// Create a virtual display with specified parameters
 /// @param width Width in pixels
 /// @param height Height in pixels

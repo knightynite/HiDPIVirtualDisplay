@@ -808,6 +808,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Times of the latest mode corrections on the virtual display.
     private var virtualModeFixTimes: [Date] = []
     private var virtualModeRecheckPending = false
+    /// The last virtual display whose mode was not readable, so that the log says it once.
+    private var unreadableModeID: CGDirectDisplayID = 0
     private var lastPanelPlacement: Date?
     private let kKeepPrimaryDisplayKey = "keepExternalAsMainDisplay"  // Keep the external monitor as the main display (menu bar)
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
@@ -815,6 +817,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kBoundMonitorSerialKey = "boundMonitorSerial"
     private let kSavedDisplayArrangementsKey = "savedDisplayArrangements"
     private let kSavedMainDisplayFingerprintKey = "savedMainDisplayFingerprint"
+    private let kEnableNotchMenuBarKey = "enableNotchMenuBar"  // Experimental: a virtual display with a notch, see notchMenuBarWanted()
     private var saveArrangementTimer: Timer?
     private var suppressArrangementSaveUntil: Date = .distantPast
     /// True while an arrangement restore is on its way, or waits because another
@@ -1336,8 +1339,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// is correct.
     @discardableResult
     func ensureVirtualDisplayMode() -> Bool {
-        guard currentVirtualID != 0, let config = virtualDisplayConfig,
-              let current = CGDisplayCopyDisplayMode(currentVirtualID) else { return true }
+        guard currentVirtualID != 0, let config = virtualDisplayConfig else { return true }
+        guard let current = CGDisplayCopyDisplayMode(currentVirtualID) else {
+            // Nothing to compare the preset with, so a wrong mode would stay.
+            if unreadableModeID != currentVirtualID {
+                unreadableModeID = currentVirtualID
+                debugLog("WARNING: virtual display \(currentVirtualID): mode not readable, a wrong mode is not corrected")
+            }
+            return true
+        }
         let width = Int(config.logicalWidth), height = Int(config.logicalHeight), pixelWidth = Int(config.width)
         if current.width == width && current.height == height && current.pixelWidth == pixelWidth { return true }
 
@@ -1596,8 +1606,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let isBuiltin = CGDisplayIsBuiltin(displayID) != 0
             let vendorID = CGDisplayVendorNumber(displayID)
 
-            // Our virtual displays use vendor ID 0x1234 (4660 decimal)
-            let isVirtualDisplay = vendorID == 0x1234
+            // Our virtual displays (vendor 0x1234 or virtual notch display)
+            let isVirtualDisplay = isOurVirtualDisplay(displayID)
 
             // Vendor 0x756E6B6E (1970170734) = "unkn" in ASCII — macOS placeholder for
             // displays whose EDID hasn't been read yet. These are ghost/phantom displays
@@ -1646,7 +1656,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nil
     }
 
-    // Check if there's an orphaned virtual display (vendor 0x1234) that we created
+    // Check if there's an orphaned virtual display that we created
     func hasOrphanedVirtualDisplay() -> Bool {
         var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
         var displayCount: UInt32 = 0
@@ -1656,9 +1666,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let displayID = displayList[i]
             // Skip the display we currently own — it's not orphaned
             if currentVirtualID != 0 && displayID == currentVirtualID { continue }
-            let vendorID = CGDisplayVendorNumber(displayID)
-            // Our virtual displays use vendor ID 0x1234 (4660 decimal)
-            if vendorID == 0x1234 {
+            // Our virtual displays (vendor 0x1234 or virtual notch display)
+            if isOurVirtualDisplay(displayID) {
                 debugLog("Found orphaned virtual display: \(displayID)")
                 return true
             }
@@ -2057,10 +2066,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let mirrorOf = CGDisplayMirrorsDisplay(displayID)
             if mirrorOf != kCGNullDirectDisplay {
                 // Only claim mirror sets whose master is one of our virtual
-                // displays (vendor 0x1234) — a mirror the user configured
-                // between two of their own displays isn't ours and must not
-                // flip the app to "active".
-                guard CGDisplayVendorNumber(mirrorOf) == 0x1234 else { continue }
+                // displays — a mirror the user configured between two of
+                // their own displays isn't ours and must not flip the app to "active".
+                guard isOurVirtualDisplay(mirrorOf) else { continue }
                 if let mode = CGDisplayCopyDisplayMode(mirrorOf) {
                     let width = mode.width
                     let height = mode.height
@@ -2249,6 +2257,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             streamItem.toolTip = "Shows the virtual display with a screen stream. No pink flashes in tests. Uses more GPU, needs Screen Recording permission, and shows about 100 updates each second."
             settingsMenu.addItem(streamItem)
         }
+
+        for item in notchMenuBarItems() { settingsMenu.addItem(item) }
 
         settingsMenu.addItem(NSMenuItem.separator())
 
@@ -2482,7 +2492,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if id == anchorID || id == targetExternalDisplayID { continue }
             if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
             let vendor = CGDisplayVendorNumber(id)
-            if vendor == 0x1234 || vendor == 0x756E6B6E { continue }
+            if isOurVirtualDisplay(id) || vendor == 0x756E6B6E { continue }
             let bounds = CGDisplayBounds(id)
             guard bounds.width > 0 && bounds.height > 0 else { continue }
             found.append((id: id, key: displayFingerprint(id)))
@@ -3342,6 +3352,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // This lets ColorSync use an identity transform instead of doing expensive
         // per-frame color conversion that was causing WindowServer deadlocks.
         let manager = VirtualDisplayManager.shared()
+        manager.notchMenuBarEnabled = notchMenuBarWanted()
         debugLog("Calling createVirtualDisplay (matching display \(externalID))...")
         let virtualID = manager.createVirtualDisplay(
             withWidth: config.width,
@@ -3353,6 +3364,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             matchingDisplay: externalID
         )
         debugLog("createVirtualDisplay returned: \(virtualID)")
+        if let reason = manager.notchFailure { debugLog("Notch menu bar: did not work, made the normal display (\(reason))") }
 
         if virtualID == 0 || virtualID == UInt32.max {
             debugLog("ERROR: Failed to create virtual display (returned \(virtualID))")
@@ -3732,6 +3744,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // re-attached in a different way, so relaunch and let the restore re-apply.
         // A setup in progress read the old value, so it gets the same treatment.
         if (isActive && currentVirtualID != 0) || isSettingUp {
+            saveCurrentDisplayArrangement()  // does nothing while a setup runs
             isRestarting = true
             StatusWindowController.shared.show(message: newValue ? "Changing to the stream..." : "Changing to the mirror...")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
@@ -3740,6 +3753,78 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         rebuildMenu()
+    }
+
+    // MARK: - Notch menu bar (experimental)
+
+    /// True when the next virtual display is to be the notch display. The two
+    /// experimental options were never run together, so the stream option wins.
+    func notchMenuBarWanted() -> Bool {
+        guard UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey) else { return false }
+        debugLog("Notch menu bar (experimental): \(streamWanted() ? "not used, the stream option is on" : "on")")
+        return !streamWanted()
+    }
+
+    /// The row in the Settings menu, and a line below it when the option cannot
+    /// work now. Nothing before macOS 15, or without the private classes for it.
+    func notchMenuBarItems() -> [NSMenuItem] {
+        guard VirtualDisplayManager.notchMenuBarAvailable() else { return [] }
+        let isOn = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
+        let item = NSMenuItem(title: "Notch Menu Bar (Experimental)", action: streamWanted() ? nil : #selector(toggleNotchMenuBar(_:)), keyEquivalent: "")
+        item.target = self
+        item.state = isOn ? .on : .off
+        item.toolTip = "Makes a virtual display with a notch, so macOS gives it the tall menu bar of a MacBook. Uses private macOS classes. A full-screen app can keep a black bar at the top."
+
+        var note: String?
+        if streamWanted() {
+            note = "Not available with the stream option"
+        } else if isOn && panelOwnModeStatus() != nil {
+            note = "No effect now: this panel mode has no virtual display"
+        } else if isOn && currentVirtualID != 0 && VirtualDisplayManager.shared().notchFailure != nil {
+            note = "Did not work: the normal virtual display is in use"
+        }
+        guard let title = note else { return [item] }
+        let noteItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        noteItem.isEnabled = false
+        noteItem.indentationLevel = 1
+        return [item, noteItem]
+    }
+
+    @objc func toggleNotchMenuBar(_ sender: NSMenuItem) {
+        let newValue = !UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
+        UserDefaults.standard.set(newValue, forKey: kEnableNotchMenuBarKey)
+        debugLog("Notch menu bar (experimental): \(newValue)")
+        // As for the stream option: a virtual display stays what it is, so restart
+        // and let the restore apply the preset again. A setup in progress read the
+        // old value, so it gets the same treatment.
+        if (isActive && currentVirtualID != 0) || isSettingUp {
+            saveCurrentDisplayArrangement()  // does nothing while a setup runs
+            isRestarting = true
+            StatusWindowController.shared.show(message: newValue ? "Changing to the notch menu bar..." : "Changing to the normal menu bar...")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                relaunchApp()
+            }
+            return
+        }
+        rebuildMenu()
+    }
+
+    /// For bug reports: what macOS reports for the notch display, and the space it
+    /// keeps for the notch at the top. 0 points means a normal menu bar. The mode is
+    /// in the line because a test tool got none for a display that it had made itself.
+    /// Without a mode, ensureVirtualDisplayMode() cannot correct a wrong one.
+    func logNotchDisplay() {
+        guard VirtualDisplayManager.shared().notchDisplayInUse else { return }
+        let id = currentVirtualID
+        let screen = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == id
+        }
+        let mode = CGDisplayCopyDisplayMode(id).map {
+            "mode \($0.width)x\($0.height) on \($0.pixelWidth)x\($0.pixelHeight) pixels"
+        } ?? "mode not readable"
+        debugLog(String(format: "  Notch display %u: IDs %04X %04X %04X, built-in %d, known as ours: %@, %@, space for the notch: %@", id,
+                        CGDisplayVendorNumber(id), CGDisplayModelNumber(id), CGDisplaySerialNumber(id), CGDisplayIsBuiltin(id),
+                        isOurVirtualDisplay(id) ? "yes" : "NO", mode, screen.map { "\($0.safeAreaInsets.top) points" } ?? "no screen found"))
     }
 
     func verifyBackingScale(externalID: CGDirectDisplayID, config: PresetConfig) {
@@ -3780,6 +3865,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let visibleFrame = screen.visibleFrame
             debugLog("  Screen frame: \(frame.width)x\(frame.height), visible: \(visibleFrame.width)x\(visibleFrame.height)")
         }
+        logNotchDisplay()
 
         // Not HiDPI and the panel is not mirroring our display: the mirror did
         // not hold. Look again once things have settled before undoing it.
@@ -3824,7 +3910,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let displayID = displayList[i]
             let isBuiltin = CGDisplayIsBuiltin(displayID) != 0
             let vendorID = CGDisplayVendorNumber(displayID)
-            let isVirtualDisplay = vendorID == 0x1234
+            let isVirtualDisplay = isOurVirtualDisplay(displayID)
             let isGhostDisplay = vendorID == 0x756E6B6E  // "unkn" — phantom display without EDID
 
             // Skip builtin, virtual, and ghost/phantom displays
@@ -3958,7 +4044,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let displayID = displayList[i]
             let vendorID = CGDisplayVendorNumber(displayID)
             let isBuiltin = CGDisplayIsBuiltin(displayID) != 0
-            let isVirtualDisplay = vendorID == 0x1234
+            let isVirtualDisplay = isOurVirtualDisplay(displayID)
             let isGhostDisplay = vendorID == 0x756E6B6E
             if isBuiltin || isVirtualDisplay || isGhostDisplay { continue }
             if displayMatchesSavedFingerprint(displayID) {
@@ -4041,6 +4127,18 @@ extension CGDisplayMode {
         return pixelWidth == nativeWidth && pixelHeight == nativeHeight &&
                width == pixelWidth && height == pixelHeight
     }
+}
+
+/// True for a virtual display that this app made, by the IDs that macOS reports.
+/// The normal one has vendor 0x1234. The notch display has the vendor and product
+/// of an Apple panel, so its serial number must be ours as well: a real Apple
+/// display does not pass. VDMIsOurVirtualDisplay() in VirtualDisplayManager.m is
+/// the same rule, and App/Tests/notch-menu-bar.sh runs both on the same displays.
+func isOurVirtualDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+    let vendor = CGDisplayVendorNumber(displayID)
+    if vendor == 0x1234 { return true }
+    return vendor == 0x0610 && CGDisplayModelNumber(displayID) == 0x0F93
+        && CGDisplaySerialNumber(displayID) == 0x4871 && CGDisplayIsBuiltin(displayID) == 0
 }
 
 struct PresetConfig {

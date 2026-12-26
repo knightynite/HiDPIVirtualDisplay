@@ -21,7 +21,7 @@ applicationWillTerminate checkCurrentState applyHDRPreference displayFingerprint
 currentArrangementKey savedArrangements displaysChangedToKnownSet saveCurrentDisplayArrangement scheduleSaveDisplayArrangement
 scheduleArrangementRestore monitorShowsVirtualDisplay virtualDisplayHasPresetSize restoreArrangementWhenPanelModeIsOurs
 restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset
-disableHiDPISync createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay saveMonitorFingerprint
+disableHiDPISync notchMenuBarWanted createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay saveMonitorFingerprint
 displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne canHoldMirror connectedMonitorMatchesSavedPreset disableHiDPIAction quitApp"
 
 {
@@ -41,7 +41,7 @@ displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne c
     done
     echo "}"
     grep -q 'func screensDidWake()' "$source" && echo 'func wakeScreens() { World.app?.screensDidWake() }' || echo 'func wakeScreens() { World.app?.screensAsleep = false }'
-    sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' "$source"
+    sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p; /^func isOurVirtualDisplay(/,/^}/p' "$source"
     cat Tests/displays/cases.swift
 } > "$work/main.swift"
 swiftc -parse-as-library -Onone -suppress-warnings -o "$work/displays" "$work/main.swift"

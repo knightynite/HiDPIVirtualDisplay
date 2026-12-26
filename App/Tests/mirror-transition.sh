@@ -39,6 +39,8 @@ final class VirtualDisplayManager {
     static func shared() -> VirtualDisplayManager { instance }
     var created: Double?, pinned: Double?
     var destroyed: UInt32?
+    var notchMenuBarEnabled = false
+    var notchFailure: String?
     func resetAllMirroring() {}
     func destroyAllVirtualDisplays() {}
     func createVirtualDisplay(withWidth: UInt32, height: UInt32, ppi: UInt32, hiDPI: Bool,
@@ -126,6 +128,8 @@ final class Setup {
         }
     }
     func stopStream(restorePanel: Bool) { streamActive = false }
+    // The notch menu bar option. See notch-menu-bar.sh.
+    func notchMenuBarWanted() -> Bool { false }
 SWIFT
 sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|restorePreset|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'

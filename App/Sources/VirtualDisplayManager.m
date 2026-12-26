@@ -14,6 +14,53 @@
 #define kIOMainPortDefault 0
 #endif
 
+// SkyLight's own classes for virtual displays, for the notch menu bar option.
+// They are private: the code finds them by name at run time and looks for every
+// method and its types before it uses the first one, see VDMNotchMissingPart().
+struct SLVSizeFloat { float width; float height; };
+struct SLVSizeInt { uint32_t width; uint32_t height; };
+struct SLVPointFloat { float x; float y; };
+struct SLVChromaticities {
+    struct SLVPointFloat red;
+    struct SLVPointFloat green;
+    struct SLVPointFloat blue;
+    struct SLVPointFloat white;
+};
+
+@interface SLVirtualDisplayConfiguration : NSObject
+@property (nonatomic) uint64_t subtype;
+- (instancetype)initWithName:(NSString *)name
+                    vendorID:(uint64_t)vendorID
+                   productID:(uint64_t)productID
+                serialNumber:(uint64_t)serialNumber
+           sizeInMillimeters:(struct SLVSizeFloat)sizeInMillimeters
+         maximumSizeInPixels:(struct SLVSizeInt)maximumSizeInPixels
+              chromaticities:(struct SLVChromaticities)chromaticities
+                       error:(NSError **)error;
+@end
+
+@interface SLVirtualDisplayMode : NSObject
+- (instancetype)initWithSizeInPixels:(struct SLVSizeInt)pixels
+                        sizeInPoints:(struct SLVSizeInt)points
+                         refreshRate:(float)rate
+                               error:(NSError **)error;
+@end
+
+@interface SLVirtualDisplaySettings : NSObject
+- (instancetype)initWithNativeMode:(SLVirtualDisplayMode *)nativeMode
+                     preferredMode:(SLVirtualDisplayMode *)preferredMode
+                     optionalModes:(NSArray<SLVirtualDisplayMode *> *)optionalModes
+                         rotations:(uint64_t)rotations
+                             error:(NSError **)error;
+@end
+
+@interface SLVirtualDisplay : NSObject
+@property (readonly, nonatomic) uint32_t displayID;
+- (instancetype)initWithConfiguration:(SLVirtualDisplayConfiguration *)config error:(NSError **)error;
+- (BOOL)applySettings:(SLVirtualDisplaySettings *)settings error:(NSError **)error;
+- (void)destroy;
+@end
+
 // Global array to retain windows that appear during display operations
 // This prevents the CGVirtualDisplay framework's internal windows from being over-released
 static NSMutableArray *_retainedWindows = nil;
@@ -27,6 +74,11 @@ static id _windowObserver = nil;
     NSArray *_modesArray;
     NSString *_displayName;
     CGDirectDisplayID _currentDisplayID;
+    // The notch display, and the objects that it was made from. Nil while the
+    // normal display above is in use. The two never exist together.
+    SLVirtualDisplay *_notchDisplay;
+    NSArray *_notchParts;
+    NSString *_notchFailure;
 }
 @end
 
@@ -41,6 +93,76 @@ static CGFloat cfDictGetFixed16(CFDictionaryRef dict, CFStringRef key) {
     int32_t raw = 0;
     CFNumberGetValue(ref, kCFNumberSInt32Type, &raw);
     return (CGFloat)raw / 65536.0;
+}
+
+// The identity of the notch display. macOS makes the notch only with the vendor
+// and product of an Apple panel: with 0x1234 and 0x5678 the same display had a
+// normal menu bar (measured on a 57" G9, macOS 27). The serial number is ours.
+// It is a fixed one for the ColorSync reason given at the normal display.
+static const uint32_t kVDMNotchVendor = 0x0610;
+static const uint32_t kVDMNotchProduct = 0x0F93;
+static const uint32_t kVDMNotchSerial = 0x4871;
+
+/// True for a virtual display that this app made, by the IDs that macOS reports.
+/// All four values of the notch display must match, so that a real Apple display
+/// does not pass. isOurVirtualDisplay() in HiDPIDisplayApp.swift is the same
+/// rule, and App/Tests/notch-menu-bar.sh runs both on one table.
+static BOOL VDMIsOurVirtualDisplay(CGDirectDisplayID displayID) {
+    uint32_t vendor = CGDisplayVendorNumber(displayID);
+    if (vendor == 0x1234) return YES;
+    return vendor == kVDMNotchVendor && CGDisplayModelNumber(displayID) == kVDMNotchProduct &&
+           CGDisplaySerialNumber(displayID) == kVDMNotchSerial && !CGDisplayIsBuiltin(displayID);
+}
+
+/// What the notch display needs and this macOS does not have: macOS 15, or a private
+/// class or method, with the types of the declarations above. Nil when all is there.
+static NSString *VDMNotchMissingPart(void) {
+    // The author of the option (#16) used it on macOS 15. Nobody has tried it on an
+    // older version, where a method with the same name could take other arguments.
+    if (@available(macOS 15.0, *)) {
+        VDMSkyLightHandle();
+    } else {
+        return @"the option needs macOS 15";
+    }
+    // A call with other types than in the declarations above can crash, and @try does
+    // not catch that. The app would then crash again after each start. The types are in
+    // the notation of the runtime, without the names of structs and the offsets.
+    const struct { const char *name; SEL method; const char *types; } needed[] = {
+        { "SLVirtualDisplayConfiguration", @selector(initWithName:vendorID:productID:serialNumber:sizeInMillimeters:maximumSizeInPixels:chromaticities:error:),
+          "@@:@QQQ{ff}{II}{{ff}{ff}{ff}{ff}}^@" },
+        { "SLVirtualDisplayConfiguration", @selector(setSubtype:), "v@:Q" },
+        { "SLVirtualDisplayMode", @selector(initWithSizeInPixels:sizeInPoints:refreshRate:error:), "@@:{II}{II}f^@" },
+        { "SLVirtualDisplaySettings", @selector(initWithNativeMode:preferredMode:optionalModes:rotations:error:), "@@:@@@Q^@" },
+        { "SLVirtualDisplay", @selector(initWithConfiguration:error:), "@@:@^@" },
+        { "SLVirtualDisplay", @selector(applySettings:error:), OBJC_BOOL_IS_BOOL ? "B@:@^@" : "c@:@^@" },  // arm64 : x86_64
+        { "SLVirtualDisplay", @selector(displayID), "I@:" },
+        { "SLVirtualDisplay", @selector(destroy), "v@:" },
+    };
+    for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++) {
+        // A class that is not there is Nil, and Nil answers NO.
+        Class cls = NSClassFromString(@(needed[i].name));
+        if (![cls instancesRespondToSelector:needed[i].method]) {
+            return [NSString stringWithFormat:@"this macOS has no -[%s %@]",
+                    needed[i].name, NSStringFromSelector(needed[i].method)];
+        }
+        const char *encoding = method_getTypeEncoding(class_getInstanceMethod(cls, needed[i].method));
+        NSMutableString *types = [NSMutableString stringWithUTF8String:encoding ?: ""];
+        [types replaceOccurrencesOfString:@"(?<=\\{)[^{=}]*=|[0-9]+" withString:@""
+                                  options:NSRegularExpressionSearch range:NSMakeRange(0, types.length)];
+        // Signed and unsigned are the lower and upper case of one letter, and the same for a call.
+        if (strcasecmp(types.UTF8String ?: "", needed[i].types) != 0) {
+            return [NSString stringWithFormat:@"this macOS has other types for -[%s %@]: %s",
+                    needed[i].name, NSStringFromSelector(needed[i].method), encoding];
+        }
+    }
+    return nil;
+}
+
+/// A mode of the notch display. Nil, with the reason in `error`, when SkyLight refuses it.
+static SLVirtualDisplayMode *VDMNotchMode(struct SLVSizeInt pixels, struct SLVSizeInt points,
+                                          double refreshRate, NSError **error) {
+    SLVirtualDisplayMode *mode = [NSClassFromString(@"SLVirtualDisplayMode") alloc];
+    return [[mode initWithSizeInPixels:pixels sizeInPoints:points refreshRate:(float)refreshRate error:error] autorelease];
 }
 
 @implementation VirtualDisplayManager
@@ -137,6 +259,124 @@ static void retainWindowIfNeeded(NSWindow *window) {
 
 - (CGDirectDisplayID)currentDisplayID {
     return _currentDisplayID;
+}
+
++ (BOOL)notchMenuBarAvailable {
+    return VDMNotchMissingPart() == nil;
+}
+
+- (BOOL)notchDisplayInUse {
+    return _notchDisplay != nil;
+}
+
+- (NSString *)notchFailure {
+    return _notchFailure;
+}
+
+/// A step of the notch display did not work. Remove what there is of it and keep
+/// the reason for the log of the app.
+- (CGDirectDisplayID)_notchDisplayFailed:(NSString *)step error:(NSError *)error {
+    [_notchFailure release];
+    _notchFailure = [(error ? [NSString stringWithFormat:@"%@: %@", step, error] : step) copy];
+    NSLog(@"VDM: No notch display (%@)", _notchFailure);
+    [self releaseDisplayObjects];
+    return kCGNullDirectDisplay;
+}
+
+/// The virtual display of the notch menu bar option (#16). Display subtype 1665
+/// and the IDs of an Apple panel make macOS treat it as a MacBook screen with a
+/// notch, and such a screen has the tall menu bar.
+/// Returns kCGNullDirectDisplay when a step fails. `notchFailure` then has the
+/// reason, and the caller makes the normal display.
+- (CGDirectDisplayID)_createNotchDisplayWithWidth:(unsigned int)width
+                                           height:(unsigned int)height
+                                              ppi:(unsigned int)ppi
+                                            hiDPI:(BOOL)hiDPI
+                                             name:(NSString *)name
+                                      refreshRate:(double)refreshRate
+                                       whitePoint:(CGPoint)whitePoint
+                                       redPrimary:(CGPoint)redPrimary
+                                     greenPrimary:(CGPoint)greenPrimary
+                                      bluePrimary:(CGPoint)bluePrimary {
+    [self releaseDisplayObjects];
+    NSString *missing = VDMNotchMissingPart();
+    if (missing) return [self _notchDisplayFailed:missing error:nil];
+
+    @try {
+        struct SLVSizeInt pixels = { width, height };
+        struct SLVSizeInt points = { hiDPI ? width / 2 : width, hiDPI ? height / 2 : height };
+
+        // The size of the desktop in points at the PPI of the preset, so a HiDPI
+        // preset has twice its PPI here. SkyLight marks a display as HiDPI only
+        // above 160 pixels per inch (read from its code). The real size of the
+        // panel is no base for this: it gives less than 160 for some presets, and
+        // while the panel mirrors, macOS reports another size for it.
+        struct SLVSizeFloat size = {
+            (float)points.width / (float)ppi * 25.4f,
+            (float)points.height / (float)ppi * 25.4f
+        };
+        struct SLVChromaticities chromaticities = {
+            { (float)redPrimary.x, (float)redPrimary.y },
+            { (float)greenPrimary.x, (float)greenPrimary.y },
+            { (float)bluePrimary.x, (float)bluePrimary.y },
+            { (float)whitePoint.x, (float)whitePoint.y }
+        };
+
+        NSError *error = nil;
+        SLVirtualDisplayConfiguration *config = [NSClassFromString(@"SLVirtualDisplayConfiguration") alloc];
+        config = [[config initWithName:name
+                              vendorID:kVDMNotchVendor
+                             productID:kVDMNotchProduct
+                          serialNumber:kVDMNotchSerial
+                     sizeInMillimeters:size
+                   maximumSizeInPixels:pixels
+                        chromaticities:chromaticities
+                                 error:&error] autorelease];
+        if (!config) return [self _notchDisplayFailed:@"configuration" error:error];
+        config.subtype = 1665;
+
+        // Two modes on the same pixels: one point per pixel, and the HiDPI mode of
+        // the preset, which is the preferred one.
+        SLVirtualDisplayMode *nativeMode = VDMNotchMode(pixels, pixels, refreshRate, &error);
+        if (!nativeMode) return [self _notchDisplayFailed:@"native mode" error:error];
+        SLVirtualDisplayMode *preferredMode = nativeMode;
+        NSArray *modes = @[nativeMode];
+        if (hiDPI) {
+            preferredMode = VDMNotchMode(pixels, points, refreshRate, &error);
+            if (!preferredMode) return [self _notchDisplayFailed:@"HiDPI mode" error:error];
+            modes = @[nativeMode, preferredMode];
+        }
+
+        SLVirtualDisplaySettings *settings = [NSClassFromString(@"SLVirtualDisplaySettings") alloc];
+        settings = [[settings initWithNativeMode:nativeMode
+                                   preferredMode:preferredMode
+                                   optionalModes:modes
+                                       rotations:1
+                                           error:&error] autorelease];
+        if (!settings) return [self _notchDisplayFailed:@"settings" error:error];
+
+        // Kept as long as the display, like the objects of the normal one.
+        _notchParts = [@[config, modes, settings] retain];
+
+        // This fails while an earlier display with the same IDs still exists.
+        // macOS can remove a display late when the screens sleep.
+        SLVirtualDisplay *display = [NSClassFromString(@"SLVirtualDisplay") alloc];
+        _notchDisplay = [display initWithConfiguration:config error:&error];
+        if (!_notchDisplay) return [self _notchDisplayFailed:@"display" error:error];
+        if (![_notchDisplay applySettings:settings error:&error]) {
+            return [self _notchDisplayFailed:@"display settings" error:error];
+        }
+        CGDirectDisplayID displayID = _notchDisplay.displayID;
+        if (displayID == kCGNullDirectDisplay) return [self _notchDisplayFailed:@"no display ID" error:nil];
+
+        _currentDisplayID = displayID;
+        NSLog(@"VDM: Notch display %u: %ux%u points on %ux%u pixels @ %.1f Hz, %.0fx%.0f mm",
+              displayID, points.width, points.height, width, height, refreshRate, size.width, size.height);
+        return displayID;
+
+    } @catch (NSException *exception) {
+        return [self _notchDisplayFailed:[NSString stringWithFormat:@"exception %@", exception] error:nil];
+    }
 }
 
 // Internal creation method that accepts explicit color primaries.
@@ -294,7 +534,7 @@ static void retainWindowIfNeeded(NSWindow *window) {
     uint32_t displayCount;
     if (CGGetOnlineDisplayList(32, displayList, &displayCount) == kCGErrorSuccess) {
         for (uint32_t i = 0; i < displayCount; i++) {
-            if (!CGDisplayIsBuiltin(displayList[i]) && CGDisplayVendorNumber(displayList[i]) != 0x1234) {
+            if (!CGDisplayIsBuiltin(displayList[i]) && !VDMIsOurVirtualDisplay(displayList[i])) {
                 CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displayList[i]);
                 if (mode) {
                     double rate = CGDisplayModeGetRefreshRate(mode);
@@ -840,6 +1080,20 @@ static CGDisplayModeRef VDMCopyPanelMode(CGDirectDisplayID displayID,
 - (void)releaseDisplayObjects {
     NSLog(@"VDM: Releasing display objects...");
 
+    // `destroy` takes the notch display away also when an autorelease pool still
+    // holds the object.
+    if (_notchDisplay) {
+        NSLog(@"VDM: Removing the notch display %u", _notchDisplay.displayID);
+        [_notchDisplay destroy];
+        [_notchDisplay release];
+        _notchDisplay = nil;
+    }
+
+    if (_notchParts) {
+        [_notchParts release];
+        _notchParts = nil;
+    }
+
     // Release in reverse order of creation
     if (_display) {
         NSLog(@"VDM: Releasing _display %p", _display);
@@ -888,11 +1142,11 @@ static CGDisplayModeRef VDMCopyPanelMode(CGDirectDisplayID displayID,
         CGDirectDisplayID displayID = displayList[i];
         CGDirectDisplayID mirrorOf = CGDisplayMirrorsDisplay(displayID);
         if (mirrorOf == kCGNullDirectDisplay) continue;
-        // Only break mirror sets that involve one of OUR virtual displays
-        // (vendor 0x1234). Mirroring the user configured between two of
-        // their own displays is none of our business.
-        if (CGDisplayVendorNumber(mirrorOf) != 0x1234 &&
-            CGDisplayVendorNumber(displayID) != 0x1234) {
+        // Only break mirror sets that involve one of OUR virtual displays.
+        // Mirroring the user configured between two of their own displays is
+        // none of our business.
+        if (!VDMIsOurVirtualDisplay(mirrorOf) &&
+            !VDMIsOurVirtualDisplay(displayID)) {
             NSLog(@"VDM: Leaving unrelated mirror set alone (%u mirrors %u)", displayID, mirrorOf);
             continue;
         }
@@ -1110,6 +1364,19 @@ static CGDisplayModeRef VDMCopyPanelMode(CGDirectDisplayID displayID,
         red   = CGPointMake(0.6400, 0.3300);
         green = CGPointMake(0.3000, 0.6000);
         blue  = CGPointMake(0.1500, 0.0600);
+    }
+
+    [_notchFailure release];
+    _notchFailure = nil;
+    if (_notchMenuBarEnabled) {
+        CGDirectDisplayID notchID = [self _createNotchDisplayWithWidth:width height:height ppi:ppi
+                                                                 hiDPI:hiDPI name:name refreshRate:refreshRate
+                                                            whitePoint:white
+                                                            redPrimary:red
+                                                          greenPrimary:green
+                                                           bluePrimary:blue];
+        if (notchID != kCGNullDirectDisplay) return notchID;
+        // It did not work. The normal display below takes its place, so the setup goes on.
     }
 
     return [self _createDisplayInternalWithWidth:width height:height ppi:ppi
