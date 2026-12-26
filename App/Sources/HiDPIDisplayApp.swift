@@ -718,8 +718,9 @@ class UpdateChecker {
         let alert = NSAlert()
         alert.messageText = "Update Downloaded"
         // Quit comes first: the new version closes itself while the old one
-        // runs. A Quit also clears the active preset.
-        alert.informativeText = "The update is downloaded and open in the Finder.\n\n1. Choose Quit in the G9 Helper menu.\n2. Drag the new G9 Helper to Applications and replace the old one.\n3. Open G9 Helper and choose your preset again."
+        // runs. A Quit also clears the active preset. The menu items are grey
+        // while this message is open, so OK comes before Quit.
+        alert.informativeText = "The update is downloaded and open in the Finder.\n\n1. Click OK, then choose Quit in the G9 Helper menu.\n2. Drag the new G9 Helper to Applications and replace the old one.\n3. Open G9 Helper and choose your preset again."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         present(alert)
