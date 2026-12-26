@@ -97,8 +97,9 @@ func check(_ name: String, _ passed: Bool) {
     checks += 1
     if !passed { failures += 1; print("FAIL \(name)\n     messages: \(alerts.map { $0.title + ": " + $0.text })\n     log: \(log)") }
 }
-let fileName = "G9.Helper-v9.9.9.dmg", savedFile = downloads.appendingPathComponent(fileName)
-func release(_ version: String) -> Reply {
+// The releases have names in .DMG since 1.3.1, see create-dmg.sh.
+let fileName = "G9.Helper-v9.9.9.DMG", savedFile = downloads.appendingPathComponent(fileName)
+func release(_ version: String, fileName: String = fileName) -> Reply {
     Reply(body: """
         {"tag_name":"v\(version)","name":"G9 Helper \(version)","html_url":"https://github.com/o/r/releases/tag/v\(version)",
          "assets":[{"name":"\(fileName)","browser_download_url":"https://github.com/o/r/releases/download/v\(version)/\(fileName)"}]}
@@ -135,6 +136,11 @@ for status in [204, 403, 404, 429, 500] {
 }
 run(release("0.0.0"))
 check("the same version: no offer", alerts.count == 1 && alerts[0].title == "You're Up to Date")
+
+run(release("9.9.9", fileName: "G9.Helper-v9.9.9.zip"))
+check("no disk image in the release: its page opens", alerts.count == 1 && opened.map { $0.lastPathComponent } == ["v9.9.9"])
+run(release("9.9.9", fileName: "G9.Helper-v9.9.9.dmg"), file: Reply(status: 404))
+check("a name in .dmg is a disk image too", alerts.count == 2 && alerts[1].text.contains("HTTP status 404") && opened.isEmpty)
 
 let unsigned = "not a disk image".data(using: .utf8)!
 run(release("9.9.9"), file: Reply(body: unsigned))

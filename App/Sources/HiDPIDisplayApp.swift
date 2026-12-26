@@ -591,8 +591,8 @@ class UpdateChecker {
     }
 
     private func downloadUpdate(release: GitHubRelease) {
-        // Find the DMG asset
-        guard let dmgAsset = release.assets.first(where: { $0.name.hasSuffix(".dmg") }) else {
+        // Find the DMG asset. The name can end in .dmg or in .DMG.
+        guard let dmgAsset = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) else {
             debugLog("No DMG found in release")
             // Fallback to opening release page
             if let url = URL(string: release.htmlUrl) {
