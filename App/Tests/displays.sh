@@ -3,7 +3,8 @@
 # wake, and the places of the other displays. It does not touch a display or a setting of this Mac.
 #   Tests/displays.sh               all cases
 #   Tests/displays.sh "lid" -v      the cases whose names start with "lid", with the log
-#   Tests/displays.sh --keep-released   macOS keeps a released virtual display until the app ends
+#   Tests/displays.sh --keep-released   as if macOS kept a released virtual display until the app
+#                                       ends. It does not (measured on macOS 27), so this may fail
 # APP_SOURCE can name another HiDPIDisplayApp.swift, for example the one of an older version.
 set -euo pipefail
 cd "$(dirname "$0")/.."

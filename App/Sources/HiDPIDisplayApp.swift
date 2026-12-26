@@ -1684,9 +1684,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Mark that we're disconnected (for auto-restore on reconnect)
         UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
 
-        // The CGVirtualDisplay framework doesn't actually destroy displays when we release
-        // the object - they persist until the app terminates. The only reliable way to
-        // clean up orphaned virtual displays is to restart the app.
+        // A restart removes every virtual display, also one of an earlier process, and
+        // the next setup starts clean. (To release our own display removes it too, while
+        // the app runs on: measured on macOS 27 after a stopped setup.)
         debugLog(">>> Restarting app to clean up virtual displays...")
 
         // Relaunch the app
@@ -1701,8 +1701,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func relaunchApp(planned: Bool = true) {
         if planned { UserDefaults.standard.set(true, forKey: kPlannedRestartKey) }
         // Switching a preset (or cleaning up after a disconnect) restarts the app
-        // so macOS reclaims the old virtual display object — CGVirtualDisplay only
-        // frees on process exit. Coming back reliably needs BOTH mechanisms below,
+        // so that the old virtual display is gone in every case.
+        // Coming back reliably needs BOTH mechanisms below,
         // because neither covers every install on its own:
         //
         //  * Under the launch agent (com.hidpi.g9helper, KeepAlive with
@@ -2806,8 +2806,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(rate.doubleValue, forKey: kRefreshRateKey)
         debugLog("Refresh rate set to: \(rate.doubleValue == 0 ? "Auto" : "\(rate.doubleValue) Hz")")
 
-        // CGVirtualDisplay objects persist until the process exits, so changing
-        // the rate on a live display has no effect — we must relaunch. The saved
+        // The rate of a live virtual display cannot change, so we relaunch. The saved
         // preset is already in kLastPresetKey from when it was applied, so
         // checkAndRestoreFromCrash() will re-apply it with the new rate.
         if (isActive || hasOrphanedVirtualDisplay()) && oldRate != rate.doubleValue {
@@ -2938,10 +2937,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        // If a virtual display is already active, we must restart the app to switch.
-        // CGVirtualDisplay objects persist until the process exits — releasing them
-        // does NOT remove the display. Restarting lets macOS reclaim the old one,
-        // and checkAndRestoreFromCrash() applies the new preset on relaunch.
+        // If a virtual display is already active, restart the app to switch. That removes
+        // the old display in every case, also one of an earlier process, and
+        // checkAndRestoreFromCrash() applies the new preset on relaunch.
         if isActive || hasOrphanedVirtualDisplay() {
             debugLog("Active display exists, saving new preset and restarting to switch cleanly...")
             stopWaitingForMonitor()
@@ -3937,7 +3935,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func disableHiDPIAction() {
-        // Virtual displays persist until process exit — must restart to truly remove them
+        // A restart removes every virtual display, also one of an earlier process
         if isActive || hasOrphanedVirtualDisplay() {
             StatusWindowController.shared.show(message: "Disabling HiDPI...")
             saveCurrentDisplayArrangement(force: true)
