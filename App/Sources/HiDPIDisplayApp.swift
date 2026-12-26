@@ -3817,6 +3817,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func quitApp() {
         debugLog("Quit requested by user")
+        // The teardown changes the displays, and the handler answered that by
+        // attaching the mirror again.
+        stopDisplayChangeMonitoring()
         disableHiDPISync()
         NSApp.terminate(nil)
     }
