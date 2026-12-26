@@ -20,7 +20,7 @@ checkAndRestoreFromCrash migratePresetName restorePreset saveCurrentPreset clear
 applicationWillTerminate checkCurrentState applyHDRPreference displayFingerprint displaysNextTo arrangementKey
 currentArrangementKey savedArrangements displaysChangedToKnownSet saveCurrentDisplayArrangement scheduleSaveDisplayArrangement
 scheduleArrangementRestore monitorShowsVirtualDisplay virtualDisplayHasPresetSize restoreArrangementWhenPanelModeIsOurs
-restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset
+restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset applyCustomConfig takeTheG9 isG9 monitorContext
 disableHiDPISync notchMenuBarWanted applyPanelOwnMode removeDisplayOfReplacedSetup createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay saveMonitorFingerprint
 displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne canHoldMirror connectedMonitorMatchesSavedPreset disableHiDPIAction quitApp"
 
@@ -40,6 +40,7 @@ displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne c
         elif [ -z "${APP_SOURCE:-}" ]; then echo "Function $name is not in $source" >&2; exit 1; fi
     done
     echo "}"
+    sed -n '/^struct MonitorContext {/,/^}/p' Sources/MonitorTools.swift
     grep -q 'func screensDidWake()' "$source" && echo 'func wakeScreens() { World.app?.screensDidWake() }' || echo 'func wakeScreens() { World.app?.screensAsleep = false }'
     sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p; /^func isOurVirtualDisplay(/,/^}/p' "$source"
     cat Tests/displays/cases.swift

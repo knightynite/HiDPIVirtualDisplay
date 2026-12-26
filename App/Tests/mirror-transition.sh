@@ -94,6 +94,7 @@ final class Setup {
     func saveCurrentPreset(_ name: String) {}
     func migratePresetName(_ name: String) -> String { name }
     func saveMonitorFingerprint(_ id: UInt32) {}
+    func takeTheG9(for config: PresetConfig) {}
     var repinned: Double?
     func scheduleAdaptiveSyncRepin(target: UInt32, rate: Double) { repinned = rate }
     func reassertPreferencesAfterSetup() {}

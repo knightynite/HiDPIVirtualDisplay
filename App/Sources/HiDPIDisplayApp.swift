@@ -2529,17 +2529,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var list = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(32, &list, &count) == .success else { return false }
-        for id in list.prefix(Int(count)) where CGDisplayVendorNumber(id) == 0x4C2D {
-            var width = 0, height = 0
-            if !VDMNativePixelSize(id, &width, &height) {
-                width = 0
-                height = 0
-            }
-            if MonitorContext.isG9Panel(vendor: 0x4C2D, model: CGDisplayModelNumber(id), nativeWidth: width, nativeHeight: height) {
-                return true
-            }
+        return list.prefix(Int(count)).contains(where: isG9)
+    }
+
+    func isG9(_ displayID: CGDirectDisplayID) -> Bool {
+        guard CGDisplayVendorNumber(displayID) == 0x4C2D else { return false }
+        var width = 0, height = 0
+        if !VDMNativePixelSize(displayID, &width, &height) {
+            width = 0
+            height = 0
         }
-        return false
+        return MonitorContext.isG9Panel(vendor: 0x4C2D, model: CGDisplayModelNumber(displayID), nativeWidth: width, nativeHeight: height)
     }
 
     /// Panel and mirror state for the Monitor submenu, read when it opens.
@@ -3184,6 +3184,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applyCustomConfig(_ config: PresetConfig) {
         // User manually applying — reset failure counter for fresh attempt
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
+        takeTheG9(for: config)
         // Save custom config to UserDefaults for crash recovery
         let presetKey = "custom-\(config.logicalWidth)x\(config.logicalHeight)"
         let customDict: [String: Any] = [
@@ -3244,6 +3245,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             debugLog("ERROR: Unknown preset \(presetName)")
             return
         }
+        takeTheG9(for: config)
 
         // If a virtual display is already active, restart the app to switch. That removes
         // the old display in every case, also one of an earlier process, and
@@ -3282,6 +3284,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.createVirtualDisplayAsync(config: config, generation: generation)
             }
         }
+    }
+
+    /// The user picked a preset with the shape of a G9 (32:9). When a G9 is there and the setup
+    /// would take another monitor, the G9 is the monitor of the preset from now on. Versions
+    /// before 1.3.1 could save the other one, for example when the G9 dropped out during a setup.
+    func takeTheG9(for config: PresetConfig) {
+        guard config.logicalWidth >= 3 * config.logicalHeight else { return }
+        // The monitor in use, or the one that the setup would take. The one in use can be out of the
+        // display list, in the mirror or in a dropout. The context then has what the setup read.
+        // Another maker can have a monitor of this shape too.
+        let monitor = monitorContext()
+        if monitor.isG9 || (monitor.nativeWidth > 0 && monitor.nativeWidth >= 3 * monitor.nativeHeight) { return }
+        var list = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(32, &list, &count)
+        guard let g9 = list.prefix(Int(count)).first(where: isG9) else { return }
+        debugLog("A preset for a G9: it goes to display \(g9), not to display \(monitor.displayID)")
+        saveMonitorFingerprint(g9)
     }
 
     // Disable HiDPI when user explicitly requests it - clears preset (no auto-restore)

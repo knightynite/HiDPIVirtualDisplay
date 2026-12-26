@@ -212,17 +212,20 @@ func CGGetOnlineDisplayList(_ max: UInt32, _ list: UnsafeMutablePointer<UInt32>?
     return .success
 }
 func display(_ id: UInt32) -> Display? { World.index(id).map { World.displays[$0] } }
+/// macOS can give no vendor for a display that is out of its list. The mirror can do that to the monitor.
+func described(_ id: UInt32) -> Display? { display(id).flatMap { $0.online ? $0 : nil } }
 func CGDisplayIsBuiltin(_ id: UInt32) -> Int32 { display(id)?.builtIn == true ? 1 : 0 }
-func CGDisplayVendorNumber(_ id: UInt32) -> UInt32 { display(id)?.vendor ?? 0xFFFF_FFFF }
-func CGDisplayModelNumber(_ id: UInt32) -> UInt32 { display(id)?.model ?? 0xFFFF_FFFF }
-func CGDisplaySerialNumber(_ id: UInt32) -> UInt32 { display(id)?.serial ?? 0xFFFF_FFFF }
+func CGDisplayVendorNumber(_ id: UInt32) -> UInt32 { described(id)?.vendor ?? 0xFFFF_FFFF }
+func CGDisplayModelNumber(_ id: UInt32) -> UInt32 { described(id)?.model ?? 0xFFFF_FFFF }
+func CGDisplaySerialNumber(_ id: UInt32) -> UInt32 { described(id)?.serial ?? 0xFFFF_FFFF }
 func CGDisplayScreenSize(_ id: UInt32) -> CGSize { CGSize(width: display(id)?.widthInMM ?? 0, height: 340) }
 func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { display(id)?.mirrors ?? 0 }
 func CGDisplayBounds(_ id: UInt32) -> CGRect { World.bounds(id) }
 func CGMainDisplayID() -> UInt32 { World.visible.first { $0.x == 0 && $0.y == 0 }?.id ?? 0 }
-struct Mode { let width: Int, height: Int, pixelWidth: Int, refreshRate: Double }
+struct Mode { let width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, refreshRate: Double }
 func DisplayMode(_ id: UInt32) -> Mode? {
-    display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width), refreshRate: $0.rate) }
+    display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width),
+                             pixelHeight: $0.sizeOfOtherApp.map { 2 * $0.1 } ?? Int($0.native.height), refreshRate: $0.rate) }
 }
 func VDMDisplayIsCaptured(_ id: UInt32) -> Bool { display(id)?.captured == true }
 func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -> Bool {
@@ -260,7 +263,6 @@ struct StandInForNSApp {
     }
 }
 let NSApp = StandInForNSApp()
-struct MonitorContext { static let g9ProductIDs: Set<UInt32> = [0x7476, 0x747A, 0x73D0] }
 @available(macOS 14.0, *) struct StreamPresenter { static let shared = StreamPresenter(); var isHealthy = false }
 final class VirtualDisplayManager {
     static let instance = VirtualDisplayManager()
@@ -361,6 +363,7 @@ final class App {
     }
     func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { config.logicalWidth == 3840 && config.logicalHeight == 1080 }
     func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id)?.rate ?? 60 }
+    func nativeRefreshRates(_ id: UInt32, includingVRR: Bool = false) -> [Double] { display(id).map { [$0.rate] } ?? [] }
     func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { nativePixelSize(id) }
     func stopDisplayChangeMonitoring() {}

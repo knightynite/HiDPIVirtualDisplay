@@ -364,6 +364,45 @@ func monitorCases() {
     scenario("two desks: a preset by hand for the Dell", wrongMonitorAllowed: true) { start([LAPTOP, G9]); World.unplug("G9"); after(60); World.plug(DELL); after(30); choose(dellPreset); after(60)
         expectSetup("by hand", mirror: ["Dell"]); choose("4k-1920x1080"); after(60); expectSetup("another preset", mirror: ["Dell"])
         World.unplug("Dell"); after(60); World.plug(DELL); after(60); expectSetup("away and back", mirror: ["Dell"]); World.plug(G9); after(60); expectSetup("the G9 comes too", mirror: ["Dell"]) }
+    // Versions before 1.3.1 could save the other monitor. The user then picks a preset of the G9 again.
+    for auto in [true, false] {
+        scenario("the Dell is the saved monitor, and the user picks a G9 preset\(auto ? "" : ", Auto-Apply is off")", wrongMonitorAllowed: true) { start([LAPTOP, DELL, G9], bound: DELL)
+            UserDefaults.standard.set(auto, forKey: "autoApplyOnConnect"); expectSetup("start", mirror: ["Dell"]); choose(preset); after(60); expectSetup("picked"); expect(World.starts == 2, "\(World.starts) starts")
+            World.arrange(left, main: "G9"); after(20); World.unplug("G9"); after(3); World.plug(G9); after(60); expectSetup("a dropout", left); World.app!.relaunchApp(); after(60); expectSetup("a restart", left) }
+        scenario("the Dell is the saved monitor, HiDPI is off, and the user picks a G9 preset\(auto ? "" : ", Auto-Apply is off")", wrongMonitorAllowed: true) { start([LAPTOP, DELL, G9], bound: DELL)
+            UserDefaults.standard.set(auto, forKey: "autoApplyOnConnect"); World.app!.disableHiDPISync(); after(10); expectIdle("off"); choose(otherPreset); after(60); expectSetup("picked"); expect(World.starts == 1, "\(World.starts) starts") }
+    }
+    for (width, height, monitor) in [(4608, 1296, "G9"), (2304, 1296, "Dell")] as [(UInt32, UInt32, String)] { for off in [false, true] {
+        scenario("the Dell is the saved monitor, and the user picks a custom scale with \(width)x\(height)\(off ? ", HiDPI is off" : "")", wrongMonitorAllowed: true) { start([LAPTOP, DELL, G9], bound: DELL)
+            if off { World.app!.disableHiDPISync(); after(10) }
+            World.app!.applyCustomConfig(PresetConfig(name: "Custom", width: 2 * width, height: 2 * height, logicalWidth: width, logicalHeight: height, ppi: 140, hiDPI: true)); after(60)
+            expectSetup("picked", mirror: [monitor]); expect(World.named("virtual")?.width == Int(width), "the virtual display has \(World.named("virtual")?.width ?? 0) points") } } }
+    scenario("the Dell is the saved monitor, and the app waits for it") { start([LAPTOP, G9], bound: DELL); after(60); expectIdle("start"); choose(preset); after(60); expectSetup("picked") }
+    scenario("the Dell is the saved monitor, and the user picks a preset for it", wrongMonitorAllowed: true) { start([LAPTOP, DELL, G9], bound: DELL); choose(dellPreset); after(60); expectSetup("picked", mirror: ["Dell"]) }
+    scenario("the Dell is the saved monitor, and the user picks a G9 preset without a G9", wrongMonitorAllowed: true) { start([LAPTOP, DELL], bound: DELL); choose(otherPreset); after(60); expectSetup("picked", mirror: ["Dell"]) }
+    let wide = Display(id: 4, name: "wide", vendor: 0x10AC, model: 0x4001, serial: 557, width: 2560, height: 720, native: CGSize(width: 5120, height: 1440), widthInMM: 1200)
+    scenario("a 32:9 monitor of another maker is the saved one, and the user picks a G9 preset for it", wrongMonitorAllowed: true) { start([LAPTOP, wide, G9], bound: wide)
+        expectSetup("start", mirror: ["wide"]); choose(otherPreset); after(60); expectSetup("picked", mirror: ["wide"]) }
+    // With Adaptive Sync, the mirrored monitor can leave the display list. It is still the monitor in use.
+    let small = Display(id: 8, name: "small G9", vendor: 0x4C2D, model: 0x7110, serial: 900, width: 2560, height: 720, native: CGSize(width: 5120, height: 1440), widthInMM: 1200)
+    func deep(_ d: Display) -> Display { var d = d; d.deepMirror = true; return d }
+    for others in [[LAPTOP, small], [LAPTOP, DELL, small], [LAPTOP, DELL]] { for g9 in [G9, deep(G9)] {
+        scenario("two G9 monitors: with \(others.map { $0.name })\(g9.deepMirror ? ", out of the list in the mirror" : "")") { start(others + [g9]); after(20); expectSetup("start"); choose(otherPreset); after(60); expectSetup("picked") } } }
+    scenario("the Dell is the saved monitor and out of the list in the mirror, and the user picks a G9 preset", wrongMonitorAllowed: true) { start([LAPTOP, deep(DELL), G9], bound: DELL); after(20)
+        expectSetup("start", mirror: ["Dell"]); choose(preset); after(60); expectSetup("picked") }
+    scenario("a 32:9 monitor of another maker is out of the list in the mirror, and the user picks a G9 preset for it", wrongMonitorAllowed: true) { start([LAPTOP, deep(wide), G9], bound: wide); after(20)
+        expectSetup("start", mirror: ["wide"]); choose(otherPreset); after(60); expectSetup("picked", mirror: ["wide"]) }
+    for wait in [1.0, 5, 10, 15, 30] { for wake in [false, true] {
+        scenario("the Dell is the saved monitor, it goes away\(wake ? " in a sleep" : ""), and the user picks a G9 preset \(wait) s later", wrongMonitorAllowed: true) { start([LAPTOP, DELL, G9], bound: DELL)
+            if wake { screensSleep() }
+            World.unplug("Dell"); if wake { after(600); macWakes() }
+            after(wait); while World.app == nil { after(1) }          // it can be between its end and its new start
+            choose(otherPreset); after(90); expectSetup("picked"); World.plug(DELL); after(60); expectSetup("the Dell is back") } } }
+    scenario("the 32:9 monitor of another maker goes away, and the user picks a G9 preset 3 s later", wrongMonitorAllowed: true) { start([LAPTOP, wide, G9], bound: wide); World.unplug("wide"); after(3)
+        choose(otherPreset); after(5); World.plug(wide); after(60); expectSetup("back", mirror: ["wide"]) }
+    scenario("the G9 is away for a moment, and the user picks a preset with the small G9 there") { start([LAPTOP, small, G9]); World.unplug("G9"); after(3); choose(otherPreset); after(5); World.plug(G9); after(60); expectSetup("back") }
+    scenario("no monitor is saved, macOS gives no size for the G9, and the user picks a G9 preset") { var g9 = G9; g9.widthInMM = 0; start([LAPTOP, DELL, g9], bound: nil, launch: false); UserDefaults.standard.set(nil, forKey: "lastActivePreset")
+        World.startApp(); after(20); expectIdle("start"); choose(preset); after(60); expectSetup("picked") }
     scenario("two desks: HiDPI switched off at the Dell") { start([LAPTOP, G9]); World.unplug("G9"); after(60); World.plug(DELL); after(30); World.app!.disableHiDPISync(); after(30); World.unplug("Dell"); after(30)
         World.plug(G9); after(90); expectIdle("back") }
     scenario("only the laptop display for 10 minutes, with a wake") { start([LAPTOP]); macWakes(); after(600); expectIdle("later"); expect(World.starts == 1, "\(World.starts) starts") }
