@@ -758,9 +758,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kSavedMainDisplayFingerprintKey = "savedMainDisplayFingerprint"
     private var saveArrangementTimer: Timer?
     private var suppressArrangementSaveUntil: Date = .distantPast
-    /// True while an arrangement restore waits because another app holds a mode
-    /// of its own on the monitor. See restoreArrangementWhenPanelModeIsOurs().
+    /// True while an arrangement restore is on its way, or waits because another
+    /// app holds a mode of its own on the monitor. Nothing is saved in that time.
+    /// See restoreArrangementWhenPanelModeIsOurs().
     private var arrangementRestorePending = false
+    private var arrangementRestoreRequests = 0
+    private var arrangementWaitLogged = false
+    /// Seen since the setup: in the mirror, the monitor has the size of the virtual
+    /// display. Only then does another size mean that another app holds the monitor.
+    private var mirroredPanelHasVirtualSize = false
+    /// The displays next to the virtual display at the last look, as the key of
+    /// their arrangement. See displaysChangedToKnownSet().
+    private var lastArrangementKey: String?
+    /// At the last look the monitor was not in the display list, or the mirror did
+    /// not start. macOS often puts the mirror back by itself when the monitor
+    /// returns, with places of its own for the other displays.
+    private var monitorWasAway = false
 
     func suppressArrangementSaving(for seconds: TimeInterval = 4.0) {
         suppressArrangementSaveUntil = Date().addingTimeInterval(seconds)
@@ -876,9 +889,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Start monitoring for display changes (disconnect detection)
         startDisplayChangeMonitoring()
+        lookForWaitingMonitor()
 
         // Check for updates in background
         UpdateChecker.shared.checkForUpdatesInBackground()
+    }
+
+    /// The monitor can be back already when the app starts. No display change
+    /// follows then, and the periodic check looks only after 30 seconds.
+    func lookForWaitingMonitor() {
+        guard wasDisconnected else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self, self.wasDisconnected else { return }
+            self.handleDisplayConfigurationChange()
+        }
     }
 
     /// Keep /tmp/g9helper.log from growing without bound (launchd also appends
@@ -936,16 +960,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             queue: .main
         ) { [weak self] _ in
             debugLog(">>> Screens did wake")
-            self?.screensAsleep = false
-            // A stream that ended during the sleep left the monitor without the
-            // mirror. The monitor needs some seconds to show up again.
-            self?.scheduleStreamFallbackLook()
-            // The panel takes a few seconds to re-enumerate; the display-change
-            // notification then repairs the mirror if it broke. The periodic
-            // check is the backstop if no notification arrives.
+            self?.screensDidWake()
         }
 
         debugLog("Display change monitoring started (notification + timer + wake + screen sleep)")
+    }
+
+    func screensDidWake() {
+        screensAsleep = false
+        // A stream that ended during the sleep left the monitor without the
+        // mirror. The monitor needs some seconds to show up again.
+        scheduleStreamFallbackLook()
+        // The panel takes a few seconds to re-enumerate; the display-change
+        // notification then repairs the mirror if it broke. The periodic
+        // check is the backstop if no notification arrives.
+        if arrangementRestorePending { scheduleArrangementRestore() }
     }
 
     func stopDisplayChangeMonitoring() {
@@ -978,12 +1007,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // mirror is still not back.
         if streamFallbackPending && !screensAsleep { scheduleStreamFallbackLook() }
 
+        // Backstops for a mirror that did not start, and for an arrangement that
+        // waits for another app to release the monitor. No display change has to
+        // follow in either case.
+        if isActive && !screensAsleep {
+            if monitorWasAway {
+                handleDisplayConfigurationChange()
+                // Still not in the mirror, and the monitor is there: a new virtual
+                // display can help, one more attempt with this one does not.
+                if monitorWasAway && !streamFallbackPending && findRealPhysicalMonitor() != nil { rebuildAfterFailedMirror() }
+                return
+            }
+            if arrangementRestorePending { scheduleArrangementRestore() }
+        }
+
         // Skip if nothing changed since last check
         var rawDisplayList = [CGDirectDisplayID](repeating: 0, count: 32)
         var currentDisplayCount: UInt32 = 0
         CGGetOnlineDisplayList(32, &rawDisplayList, &currentDisplayCount)
 
-        if isActive && currentDisplayCount == lastDisplayCount && lastRealMonitorID != 0 {
+        if isActive && currentDisplayCount == lastDisplayCount && lastRealMonitorID != 0
+            && (CGDisplayMirrorsDisplay(lastRealMonitorID) == currentVirtualID
+                || (displayIsOnline(lastRealMonitorID) && canHoldMirror(lastRealMonitorID))) {
             return
         }
 
@@ -1160,6 +1205,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             stopStream(restorePanel: false)
         }
         if CGDisplayMirrorsDisplay(physical) == currentVirtualID {
+            // The monitor can come back under a new display ID, already in the mirror.
+            if physical != targetExternalDisplayID && CGDisplayMirrorsDisplay(targetExternalDisplayID) != currentVirtualID {
+                debugLog("The monitor has a new display ID: \(targetExternalDisplayID) -> \(physical)")
+                targetExternalDisplayID = physical
+            }
             if afterStream {
                 // macOS put the mirror back by itself when the display woke (seen on a 57" G9).
                 debugLog("Stream: after the wake the monitor mirrors the virtual display again")
@@ -1173,6 +1223,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         debugLog("Mirror link broken — re-attaching \(currentVirtualID) -> \(physical) without rebuild")
         let manager = VirtualDisplayManager.shared()
         let rate = getDisplayRefreshRate(physical)
+        logReturnedPanel(physical, rate: rate)
         let ok = manager.mirrorDisplay(currentVirtualID, toDisplay: physical, atRate: rate)
         debugLog("Re-attach mirror result: \(ok)")
         if ok {
@@ -1185,6 +1236,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         return ok
+    }
+
+    /// The monitor can come back with a shorter list of modes than at the setup.
+    /// The mirror then has a lower rate or fewer pixels until the preset is
+    /// applied again with the full list, so the log has to say it.
+    func logReturnedPanel(_ panel: CGDirectDisplayID, rate: Double) {
+        guard let size = nativePixelSize(panel), boundPanelNativeWidth > 0 else { return }
+        let source = CGDisplayCopyDisplayMode(currentVirtualID)?.refreshRate ?? 0
+        let sizeChanged = Int(size.width) != boundPanelNativeWidth || Int(size.height) != boundPanelNativeHeight
+        guard sizeChanged || (source > 0 && abs(source - rate) > 0.5) else { return }
+        debugLog("WARNING: panel \(panel) is back with native \(Int(size.width))x\(Int(size.height)) at \(rate) Hz. The setup had \(boundPanelNativeWidth)x\(boundPanelNativeHeight) at \(source) Hz")
     }
 
     /// Put the virtual display in the mode of its preset. macOS keeps the last
@@ -1313,17 +1375,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.applyHDRPreference()
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        // HDR changes the mode of the monitor, so the arrangement comes after it.
+        let settle = UserDefaults.standard.bool(forKey: kKeepHDREnabledKey) ? 2.5 : 2.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
             guard let self = self, generation == self.setupGeneration else { return }
-            self.ensureMirrorIntact()
-            if self.restoreDisplayArrangement() {
-                debugLog("Arrangement: restored successfully after setup")
-            } else {
-                if UserDefaults.standard.bool(forKey: self.kKeepPrimaryDisplayKey) {
-                    self.applyPrimaryDisplayPreference()
-                }
-                self.scheduleSaveDisplayArrangement()
-            }
+            self.monitorWasAway = !self.ensureMirrorIntact()
+            self.arrangementRestorePending = true
+            self.restoreArrangementWhenPanelModeIsOurs()
+            self.lastArrangementKey = self.currentArrangementKey()
             self.isSettingUp = false
             debugLog("HiDPI setup and arrangement restore fully settled")
         }
@@ -1346,6 +1405,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             if realMonitor == nil {
                 debugLog("Physical monitor not found - confirming before cleanup")
+                monitorWasAway = true
                 scheduleDisconnectConfirmation()
                 return
             } else {
@@ -1358,8 +1418,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // The stream has no mirror. There, only a stream that ended and
                 // gave way to the mirror counts as a re-attach.
                 let wasStreaming = streamActive
-                let mirrorWasBroken = !wasStreaming && physical != nil && CGDisplayMirrorsDisplay(physical!) != currentVirtualID
+                let mirrorWasBroken = !wasStreaming && physical != nil
+                    && (CGDisplayMirrorsDisplay(physical!) != currentVirtualID
+                        || CGDisplayMirrorsDisplay(targetExternalDisplayID) != currentVirtualID)
+                // Look before the repair too: another app can set a small mode on
+                // the virtual display, and macOS then moves the other displays.
+                let sizeWasOurs = virtualDisplayHasPresetSize()
                 let mirrorOk = ensureMirrorIntact()
+                let sizeCorrected = !sizeWasOurs && virtualDisplayHasPresetSize()
                 if streamFallbackPending && !mirrorOk {
                     // Awake, and the mirror is not there yet. The displays can still be
                     // on their way back, so look again in a moment. No save now: the
@@ -1371,22 +1437,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // If this notification was the panel dropping into the deep
                 // (offline) Adaptive Sync mirror, restore the fixed mode.
                 repinIfDeepMirrorFormed()
-                if mirrorBroken && mirrorOk {
-                    debugLog("Mirror reattached after dropout — suppressing save and scheduling arrangement restore in 2.0s")
-                    suppressArrangementSaving(for: 4.0)
-                    arrangementRestorePending = true
-                    let generation = setupGeneration
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        guard let self = self, generation == self.setupGeneration else { return }
-                        self.restoreArrangementWhenPanelModeIsOurs()
-                    }
+                guard mirrorOk else {
+                    // The monitor is not in the mirror. What macOS shows now is not
+                    // the arrangement of the user, so nothing is saved.
+                    debugLog("Arrangement: no save, the mirror is not back")
+                    monitorWasAway = true
+                    return
+                }
+                let cameBack = monitorWasAway
+                monitorWasAway = false
+                let otherDisplays = displaysChangedToKnownSet()
+                if mirrorBroken || cameBack || sizeCorrected || otherDisplays {
+                    let reason = mirrorBroken ? "the mirror was attached again" : cameBack ? "the monitor is back"
+                        : sizeCorrected ? "the virtual display had another size" : "another display came or went"
+                    debugLog("Arrangement: \(reason), no save, restore in 2 s")
+                    scheduleArrangementRestore()
                 } else if arrangementRestorePending {
                     // A later display change while the restore waits: look again.
-                    let generation = setupGeneration
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                        guard let self = self, generation == self.setupGeneration else { return }
-                        self.restoreArrangementWhenPanelModeIsOurs()
-                    }
+                    scheduleArrangementRestore()
                 } else {
                     scheduleSaveDisplayArrangement()
                 }
@@ -1410,9 +1478,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let autoApply = UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey)
             if autoApply, let lastPreset = UserDefaults.standard.string(forKey: kLastPresetKey), !lastPreset.isEmpty {
                 if !connectedMonitorMatchesSavedPreset() {
-                    debugLog("Display reconnected but doesn't match saved preset — skipping auto-apply")
-                    wasDisconnected = false
-                    UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+                    debugLog("Display reconnected but doesn't match saved preset — still waiting for the saved monitor")
                     return
                 }
                 debugLog("Auto-applying last preset: \(lastPreset)")
@@ -1469,7 +1535,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             // Real monitors are: not built-in, not virtual (0x1234), not ghost (0x756E6B6E "unkn")
-            if !isBuiltin && !isVirtualDisplay && !isGhostDisplay {
+            if !isBuiltin && !isVirtualDisplay && !isGhostDisplay && canHoldMirror(displayID) {
                 if verbose {
                     debugLog("Found real physical monitor: \(displayID) (vendor: \(vendorID))")
                 }
@@ -1547,15 +1613,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if self.findRealPhysicalMonitor() != nil {
                 self.disconnectConfirmationPending = false
                 debugLog("Monitor is back (transient dropout) — verifying mirror instead of cleaning up")
-                if self.isActive && !self.ensureMirrorIntact() {
-                    // Virtual display didn't survive the dropout — full restore.
-                    if let preset = UserDefaults.standard.string(forKey: self.kLastPresetKey), !preset.isEmpty {
-                        debugLog("Mirror unrecoverable after dropout — rebuilding")
-                        UserDefaults.standard.set(0, forKey: self.kMirrorFailureCountKey)
-                        self.isSettingUp = true
-                        self.setupGeneration += 1
-                        self.restorePreset(preset)
-                    }
+                if self.isActive && self.ensureMirrorIntact() {
+                    // macOS can have put the mirror back itself, and no display
+                    // change has to follow this look.
+                    self.monitorWasAway = false
+                    self.scheduleArrangementRestore()
+                } else if self.isActive {
+                    self.rebuildAfterFailedMirror()
                 }
                 return
             }
@@ -1570,6 +1634,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(0, forKey: self.kMirrorFailureCountKey)  // Reset for reconnection
             self.cleanupAfterDisconnect()
         }
+    }
+
+    /// Virtual display didn't survive the dropout — full restore. The setup counts
+    /// its failures and gives up after some of them.
+    func rebuildAfterFailedMirror() {
+        guard let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return }
+        debugLog("Mirror unrecoverable after dropout — rebuilding")
+        UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
+        isSettingUp = true
+        setupGeneration += 1
+        restorePreset(preset)
     }
 
     func cleanupAfterDisconnect() {
@@ -1674,7 +1749,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupGeneration += 1  // Cancel any in-flight setup steps
         isSettingUp = false   // A cancelled setup step won't clear this itself
 
-        if !isRestarting {
+        // After the menu Quit the preset is off already, and the arrangement is saved.
+        if !isRestarting && isActive {
             saveCurrentDisplayArrangement(force: true)
         }
 
@@ -1733,7 +1809,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Only restore if external display is connected
                 if findExternalDisplay() != nil {
                     if !connectedMonitorMatchesSavedPreset() {
-                        debugLog("Detected restart after crash, but connected monitor doesn't match saved preset — skipping auto-restore")
+                        debugLog("Detected restart after crash, but connected monitor doesn't match saved preset — waiting for the saved monitor")
+                        wasDisconnected = true
+                        UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
                         return
                     }
                     debugLog("Detected restart after crash, auto-restoring preset: \(lastPreset)")
@@ -1826,8 +1904,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Schedule creation
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self else { return }
+            if generation == self.setupGeneration && !self.connectedMonitorMatchesSavedPreset() {
+                debugLog("The saved monitor went away before the restore, waiting for it")
+                self.wasDisconnected = true
+                UserDefaults.standard.set(true, forKey: self.kWasDisconnectedKey)
+                self.isSettingUp = false
+                StatusWindowController.shared.hide()
+                self.rebuildMenu()
+                return
+            }
             autoreleasepool {
-                self?.createVirtualDisplayAsync(config: config, generation: generation)
+                self.createVirtualDisplayAsync(config: config, generation: generation)
             }
         }
 
@@ -2285,14 +2373,65 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Display Arrangement Management
 
-    // Fingerprint based on EDID vendor, model, and serial. Note: two identical
-    // monitors that both report serial zero will share a fingerprint and collapse
-    // into one record.
+    // Fingerprint based on EDID vendor, model, and serial. Two identical monitors
+    // that both report serial zero have the same one. See arrangementKey().
     func displayFingerprint(_ displayID: CGDirectDisplayID) -> String {
         let vendor = CGDisplayVendorNumber(displayID)
         let model = CGDisplayModelNumber(displayID)
         let serial = CGDisplaySerialNumber(displayID)
         return "\(vendor)_\(model)_\(serial)"
+    }
+
+    /// The displays that the arrangement code handles: not the virtual display, not
+    /// the monitor, not a display in a mirror, and none without an identity or a
+    /// place on the desktop.
+    func displaysNextTo(_ anchorID: CGDirectDisplayID) -> [(id: CGDirectDisplayID, key: String)] {
+        var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
+        var displayCount: UInt32 = 0
+        guard CGGetOnlineDisplayList(32, &displayList, &displayCount) == .success else { return [] }
+        var found: [(id: CGDirectDisplayID, key: String)] = []
+        for id in displayList[0..<Int(displayCount)] {
+            if id == anchorID || id == targetExternalDisplayID { continue }
+            if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
+            let vendor = CGDisplayVendorNumber(id)
+            if vendor == 0x1234 || vendor == 0x756E6B6E { continue }
+            let bounds = CGDisplayBounds(id)
+            guard bounds.width > 0 && bounds.height > 0 else { continue }
+            found.append((id: id, key: displayFingerprint(id)))
+        }
+        return found
+    }
+
+    /// One arrangement for each size of the anchor and each set of displays next to
+    /// it. macOS does the same: with one display more or less, the others have
+    /// other places, and the places of two sets must not mix. nil when there is no
+    /// other display, or when two of them have the same fingerprint: the app cannot
+    /// tell them apart, so macOS places them.
+    func arrangementKey(anchorSize: CGSize, displays: [String]) -> String? {
+        guard anchorSize.width > 0, anchorSize.height > 0, !displays.isEmpty,
+              Set(displays).count == displays.count else { return nil }
+        return (["\(Int(anchorSize.width))x\(Int(anchorSize.height))"] + displays.sorted()).joined(separator: " ")
+    }
+
+    func currentArrangementKey() -> String? {
+        guard currentVirtualID != 0 else { return nil }
+        return arrangementKey(anchorSize: CGDisplayBounds(currentVirtualID).size,
+                              displays: displaysNextTo(currentVirtualID).map { $0.key })
+    }
+
+    func savedArrangements() -> [String: [String: [String: Int]]] {
+        return UserDefaults.standard.dictionary(forKey: kSavedDisplayArrangementsKey) as? [String: [String: [String: Int]]] ?? [:]
+    }
+
+    /// True when another set of displays is online than at the last look, and the
+    /// app has an arrangement for it: the lid opens or closes, or a dock monitor
+    /// shows up late. Call it at each display change, because it also notes the set.
+    func displaysChangedToKnownSet() -> Bool {
+        let key = currentArrangementKey()
+        let last = lastArrangementKey
+        lastArrangementKey = key
+        guard let known = key, known != last else { return false }
+        return savedArrangements()[known] != nil
     }
 
     /// Save the relative position of all secondary displays relative to the primary/anchor display.
@@ -2301,26 +2440,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !force {
             guard !isSettingUp && !isRestarting else { return }
         }
-        // While a restore waits, the displays are in another app's temporary
-        // layout. That layout is not the arrangement of the user.
+        // Displays leave the list one after the other when the screens go to sleep.
+        if screensAsleep { return }
+        // While a restore waits, the displays are in a temporary layout of macOS or
+        // of another app. That layout is not the arrangement of the user.
         if arrangementRestorePending {
-            debugLog("Arrangement: save skipped, a restore waits until another app releases the monitor")
+            debugLog("Arrangement: save skipped, a restore comes first")
             return
         }
-        // With the monitor gone, macOS moves the other displays to a layout of
-        // its own. That layout is not the arrangement of the user. A monitor in
-        // a hardware mirror can be absent from the online list, so the mirror
-        // is checked first.
-        if isActive && currentVirtualID != 0 && targetExternalDisplayID != 0
-            && CGDisplayMirrorsDisplay(targetExternalDisplayID) != currentVirtualID
-            && !displayIsOnline(targetExternalDisplayID) {
-            debugLog("Arrangement: save skipped, the monitor is not connected")
+        // With the monitor gone or out of the mirror, macOS moves the other displays
+        // to a layout of its own. That layout is not the arrangement of the user.
+        if isActive && currentVirtualID != 0 && !monitorShowsVirtualDisplay() {
+            debugLog("Arrangement: save skipped, the monitor does not show the virtual display")
             return
         }
 
-        let now = Date()
-        guard now >= suppressArrangementSaveUntil else {
-            let delay = max(0.1, suppressArrangementSaveUntil.timeIntervalSince(now) + 0.1)
+        // Not `now >= suppressArrangementSaveUntil`: the generic comparison of Date
+        // uses a Foundation function that early betas of macOS 27.2 do not have.
+        let wait = suppressArrangementSaveUntil.timeIntervalSince(Date())
+        guard wait <= 0 else {
+            let delay = max(0.1, wait + 0.1)
             debugLog("Arrangement: save suppressed during configuration transition, rescheduling in \(String(format: "%.2f", delay))s")
             saveArrangementTimer?.invalidate()
             saveArrangementTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
@@ -2339,63 +2478,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let anchorBounds = CGDisplayBounds(anchorID)
-        guard anchorBounds.width > 0 && anchorBounds.height > 0 else { return }
-        let anchorSizeKey = "\(Int(anchorBounds.width))x\(Int(anchorBounds.height))"
+        let others = displaysNextTo(anchorID)
+        // With no second display there is nothing to save.
+        guard let key = arrangementKey(anchorSize: anchorBounds.size, displays: others.map { $0.key }) else { return }
+        var arrangements = savedArrangements()
+        // Without a preset the monitor is the anchor, at the size that macOS picked.
+        // It can have the size of a preset, and then the arrangement of the preset stays.
+        if !isActive && arrangements[key] != nil { return }
 
-        var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
-        var displayCount: UInt32 = 0
-        guard CGGetOnlineDisplayList(32, &displayList, &displayCount) == .success else { return }
-
-        // Track which display is currently the main display
-        let currentMainID = CGMainDisplayID()
-        let mainFingerprint: String
-        if currentMainID == anchorID || CGDisplayMirrorsDisplay(currentMainID) == anchorID {
-            mainFingerprint = "anchor"
-        } else {
-            mainFingerprint = displayFingerprint(currentMainID)
-        }
-        var allLayouts = UserDefaults.standard.dictionary(forKey: kSavedDisplayArrangementsKey) as? [String: [String: [String: Int]]] ?? [:]
-        var sizeDict = allLayouts[anchorSizeKey] ?? [:]
-        var savedCount = 0
-
-        for i in 0..<Int(displayCount) {
-            let id = displayList[i]
-            if id == anchorID { continue }
-            if id == targetExternalDisplayID { continue }
-            if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
-
-            let vendor = CGDisplayVendorNumber(id)
-            if vendor == 0x1234 || vendor == 0x756E6B6E { continue }
-
-            let bounds = CGDisplayBounds(id)
-            guard bounds.width > 0 && bounds.height > 0 else { continue }
-
+        var places: [String: [String: Int]] = [:]
+        for other in others {
+            let bounds = CGDisplayBounds(other.id)
             let relX = Int(bounds.origin.x - anchorBounds.origin.x)
             let relY = Int(bounds.origin.y - anchorBounds.origin.y)
-            let key = displayFingerprint(id)
-
-            sizeDict[key] = [
+            places[other.key] = [
                 "relX": relX,
                 "relY": relY,
                 "width": Int(bounds.width),
                 "height": Int(bounds.height)
             ]
-            savedCount += 1
-            debugLog("Arrangement: saved relative position for monitor \(key) at (\(relX), \(relY)) for anchor size \(anchorSizeKey)")
+            debugLog("Arrangement: display \(other.id) is at (\(relX), \(relY)) from the anchor")
         }
 
-        if savedCount > 0 {
-            // The main display belongs to the arrangement. With no second display
-            // there is nothing to save, and the main display is then the anchor.
-            // A save at that time (the lid is closed, a display is not listed yet)
-            // must not replace the main display that the user chose.
-            var mainDict = UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String] ?? [:]
-            mainDict[anchorSizeKey] = mainFingerprint
-            UserDefaults.standard.set(mainDict, forKey: kSavedMainDisplayFingerprintKey)
-            allLayouts[anchorSizeKey] = sizeDict
-            UserDefaults.standard.set(allLayouts, forKey: kSavedDisplayArrangementsKey)
-            debugLog("Arrangement: saved \(savedCount) secondary monitor position(s) for anchor \(anchorSizeKey), main=\(mainFingerprint)")
+        // The main display belongs to the arrangement of this set of displays. With
+        // the lid closed, macOS picks another one, and that is not the user's choice.
+        // The stream makes the virtual display the main display, and that is not
+        // the user's choice either.
+        let currentMainID = CGMainDisplayID()
+        let mainIsAnchor = currentMainID == anchorID || CGDisplayMirrorsDisplay(currentMainID) == anchorID
+        if !streamActive {
+            var mainDisplays = UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String] ?? [:]
+            mainDisplays[key] = mainIsAnchor ? "anchor" : displayFingerprint(currentMainID)
+            UserDefaults.standard.set(mainDisplays, forKey: kSavedMainDisplayFingerprintKey)
         }
+
+        arrangements[key] = places
+        UserDefaults.standard.set(arrangements, forKey: kSavedDisplayArrangementsKey)
+        debugLog("Arrangement: saved \(others.count) other display(s) for \(Int(anchorBounds.width))x\(Int(anchorBounds.height)), main display \(mainIsAnchor ? "is the anchor" : "\(currentMainID)")")
     }
 
     func scheduleSaveDisplayArrangement() {
@@ -2405,8 +2524,35 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Restore the relative arrangement of secondary displays with anchorID at (0, 0).
-    @discardableResult
+    /// Bring the arrangement of the user back in a moment. Until then nothing is
+    /// saved: macOS or another app has just placed the displays.
+    func scheduleArrangementRestore() {
+        suppressArrangementSaving(for: 4.0)
+        arrangementRestorePending = true
+        arrangementRestoreRequests += 1
+        let generation = setupGeneration, request = arrangementRestoreRequests
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            // Only the last request counts: macOS can still move displays before it.
+            guard let self = self, generation == self.setupGeneration,
+                  request == self.arrangementRestoreRequests else { return }
+            self.restoreArrangementWhenPanelModeIsOurs()
+        }
+    }
+
+    /// The monitor shows the virtual display, through the mirror or the stream.
+    /// The mirror is readable on a monitor that is not in the online list, too.
+    func monitorShowsVirtualDisplay() -> Bool {
+        return streamActive || (targetExternalDisplayID != 0 && currentVirtualID != 0
+            && CGDisplayMirrorsDisplay(targetExternalDisplayID) == currentVirtualID)
+    }
+
+    /// False while another app holds a small mode on the virtual display.
+    func virtualDisplayHasPresetSize() -> Bool {
+        guard currentVirtualID != 0, let config = virtualDisplayConfig else { return true }
+        let size = CGDisplayBounds(currentVirtualID).size
+        return Int(size.width) == Int(config.logicalWidth) && Int(size.height) == Int(config.logicalHeight)
+    }
+
     /// Restore the arrangement after a mirror re-attach, but not while another
     /// app holds a mode of its own on the monitor. A PowerPoint slide show with
     /// a second display takes the monitor out of the mirror and sets it to
@@ -2415,107 +2561,95 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// (measured on a 57" G9: the monitor stayed at 1920x1080 after the show).
     /// In a mirror that is ours, the monitor has the size of the virtual display.
     func restoreArrangementWhenPanelModeIsOurs() {
-        guard arrangementRestorePending, isActive, currentVirtualID != 0 else { return }
-        if let panel = findExternalDisplay() {
-            let panelSize = CGDisplayBounds(panel).size
-            let virtualSize = CGDisplayBounds(currentVirtualID).size
-            if CGDisplayMirrorsDisplay(panel) != currentVirtualID || panelSize != virtualSize {
-                debugLog("Arrangement: the monitor is at \(Int(panelSize.width))x\(Int(panelSize.height)), the mirror is \(Int(virtualSize.width))x\(Int(virtualSize.height)); another app holds the monitor, restore waits")
-                return
+        // Asleep, the wake asks for this look again.
+        guard arrangementRestorePending, isActive, currentVirtualID != 0, !screensAsleep else { return }
+        // The size of a monitor that is not in the online list is not readable, and
+        // with the stream the monitor has a size of its own.
+        let panelSize = CGDisplayBounds(targetExternalDisplayID).size
+        let virtualSize = CGDisplayBounds(currentVirtualID).size
+        let sizeCounts = !streamActive && displayIsOnline(targetExternalDisplayID)
+        if sizeCounts && panelSize == virtualSize { mirroredPanelHasVirtualSize = true }
+        let anotherSize = sizeCounts && mirroredPanelHasVirtualSize && panelSize != virtualSize
+        if !monitorShowsVirtualDisplay() || anotherSize {
+            if !arrangementWaitLogged {
+                arrangementWaitLogged = true
+                debugLog("Arrangement: the monitor is at \(Int(panelSize.width))x\(Int(panelSize.height)), the virtual display is \(Int(virtualSize.width))x\(Int(virtualSize.height)); another app holds the monitor or it is away, restore waits")
             }
+            return
         }
-        _ = restoreDisplayArrangement()
+        restoreArrangementNow()
     }
 
-    func restoreDisplayArrangement() -> Bool {
+    /// Put the saved arrangement back. Without one for these displays, the setting
+    /// for the main display counts, and what macOS shows now is saved.
+    func restoreArrangementNow() {
+        arrangementWaitLogged = false
+        let result = restoreDisplayArrangement()
+        if result == .inPlace { return }
+        if UserDefaults.standard.bool(forKey: kKeepPrimaryDisplayKey) {
+            applyPrimaryDisplayPreference()
+        }
+        if result == .nothingSaved { scheduleSaveDisplayArrangement() }
+    }
+
+    enum ArrangementRestore { case inPlace, nothingSaved, failed }
+
+    /// Restore the relative arrangement of secondary displays with anchorID at (0, 0).
+    func restoreDisplayArrangement() -> ArrangementRestore {
         arrangementRestorePending = false
         let anchorID = currentVirtualID != 0 ? currentVirtualID : targetExternalDisplayID
         guard anchorID != 0 else {
             debugLog("Arrangement: no active anchor display, skipping restore")
-            return false
+            return .failed
         }
 
         let currentAnchorBounds = CGDisplayBounds(anchorID)
-        let curAnchorW = Int(currentAnchorBounds.width)
-        let curAnchorH = Int(currentAnchorBounds.height)
-        guard curAnchorW > 0 && curAnchorH > 0 else { return false }
-        let anchorSizeKey = "\(curAnchorW)x\(curAnchorH)"
-
-        let allLayouts = UserDefaults.standard.dictionary(forKey: kSavedDisplayArrangementsKey) as? [String: [String: [String: Int]]]
-        guard let savedDict = allLayouts?[anchorSizeKey], !savedDict.isEmpty else {
-            debugLog("Arrangement: no saved arrangement for anchor size \(anchorSizeKey), falling back to macOS placement")
-            return false
+        let anchorSize = "\(Int(currentAnchorBounds.width))x\(Int(currentAnchorBounds.height))"
+        let others = displaysNextTo(anchorID)
+        guard let key = arrangementKey(anchorSize: currentAnchorBounds.size, displays: others.map { $0.key }) else {
+            debugLog(others.isEmpty ? "Arrangement: no other display"
+                                    : "Arrangement: two of the \(others.count) other displays have the same identity, macOS places them")
+            return .nothingSaved
+        }
+        guard let places = savedArrangements()[key] else {
+            debugLog("Arrangement: none saved for \(anchorSize) with these \(others.count) other display(s), macOS places them")
+            return .nothingSaved
         }
 
-        var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
-        var displayCount: UInt32 = 0
-        guard CGGetOnlineDisplayList(32, &displayList, &displayCount) == .success else { return false }
-
-        // Drop pruning: displays temporarily offline (clamshell mode, slow wakeup)
-        // retain their saved layout entries.
-
-        var displaysToConfigure: [(id: CGDirectDisplayID, targetX: Int32, targetY: Int32)] = []
-        var foundAnySaved = false
-
-        for i in 0..<Int(displayCount) {
-            let id = displayList[i]
-            if id == anchorID { continue }
-            if id == targetExternalDisplayID { continue }
-            if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
-
-            let vendor = CGDisplayVendorNumber(id)
-            if vendor == 0x1234 || vendor == 0x756E6B6E { continue }
-
-            let bounds = CGDisplayBounds(id)
-            let key = displayFingerprint(id)
-
-            if let saved = savedDict[key],
-               let relX = saved["relX"],
-               let relY = saved["relY"] {
-                displaysToConfigure.append((id: id, targetX: Int32(relX), targetY: Int32(relY)))
-                foundAnySaved = true
-            } else {
-                let relX = Int32(bounds.origin.x - currentAnchorBounds.origin.x)
-                let relY = Int32(bounds.origin.y - currentAnchorBounds.origin.y)
-                displaysToConfigure.append((id: id, targetX: relX, targetY: relY))
-            }
+        var displaysToConfigure: [(id: CGDirectDisplayID, key: String, targetX: Int32, targetY: Int32)] = []
+        var frames = [CGRect(origin: .zero, size: currentAnchorBounds.size)]
+        for other in others {
+            guard let relX = places[other.key]?["relX"], let relY = places[other.key]?["relY"] else { return .nothingSaved }
+            displaysToConfigure.append((id: other.id, key: other.key, targetX: Int32(relX), targetY: Int32(relY)))
+            frames.append(CGRect(origin: CGPoint(x: relX, y: relY), size: CGDisplayBounds(other.id).size))
+        }
+        // A display can have another resolution than at the save, and no longer fit.
+        for i in frames.indices where frames[(i + 1)...].contains(where: { $0.intersects(frames[i]) }) {
+            debugLog("Arrangement: the saved places overlap at the present resolutions, macOS places the displays")
+            return .nothingSaved
         }
 
-        guard foundAnySaved else {
-            debugLog("Arrangement: no online secondary displays matched saved arrangements for \(anchorSizeKey)")
-            return false
-        }
-
-        let keepPrimary = UserDefaults.standard.bool(forKey: kKeepPrimaryDisplayKey)
-        let savedMainFingerprint: String?
-        if let mainDict = UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String] {
-            savedMainFingerprint = mainDict[anchorSizeKey]
-        } else {
-            savedMainFingerprint = UserDefaults.standard.string(forKey: kSavedMainDisplayFingerprintKey)
-        }
+        // The stream needs the virtual display as the main display.
+        let keepPrimary = UserDefaults.standard.bool(forKey: kKeepPrimaryDisplayKey) || streamActive
+        let savedMain = (UserDefaults.standard.dictionary(forKey: kSavedMainDisplayFingerprintKey) as? [String: String])?[key]
 
         var shiftX: Int32 = 0
         var shiftY: Int32 = 0
 
         // If user didn't request anchor as main display, and target wasn't main when activated:
-        if !keepPrimary {
-            if let targetMainFp = savedMainFingerprint, targetMainFp != "anchor" {
-                if let mainSec = displaysToConfigure.first(where: { displayFingerprint($0.id) == targetMainFp }) {
-                    shiftX = -mainSec.targetX
-                    shiftY = -mainSec.targetY
-                    debugLog("Arrangement: shifting arrangement by (\(shiftX), \(shiftY)) to keep saved main display \(targetMainFp) at (0, 0)")
-                } else {
-                    // Saved main display is offline (e.g. clamshell mode with closed built-in panel).
-                    // Keep whichever display is currently main at (0, 0) so anchor is not promoted.
-                    let currentMain = CGMainDisplayID()
-                    if currentMain == anchorID || CGDisplayMirrorsDisplay(currentMain) == anchorID {
-                        shiftX = 0
-                        shiftY = 0
-                    } else if let curMainSec = displaysToConfigure.first(where: { $0.id == currentMain }) {
-                        shiftX = -curMainSec.targetX
-                        shiftY = -curMainSec.targetY
-                        debugLog("Arrangement: saved main offline, keeping current main display \(currentMain) at (0, 0) via shift (\(shiftX), \(shiftY))")
-                    }
+        if !keepPrimary && savedMain != "anchor" {
+            if let mainSec = displaysToConfigure.first(where: { $0.key == savedMain }) {
+                shiftX = -mainSec.targetX
+                shiftY = -mainSec.targetY
+                debugLog("Arrangement: display \(mainSec.id) stays the main display, shift (\(shiftX), \(shiftY))")
+            } else {
+                // The saved main display is not one of these displays.
+                // Keep whichever display is currently main at (0, 0) so anchor is not promoted.
+                let currentMain = CGMainDisplayID()
+                if let curMainSec = displaysToConfigure.first(where: { $0.id == currentMain }) {
+                    shiftX = -curMainSec.targetX
+                    shiftY = -curMainSec.targetY
+                    debugLog("Arrangement: saved main offline, keeping current main display \(currentMain) at (0, 0) via shift (\(shiftX), \(shiftY))")
                 }
             }
         }
@@ -2534,25 +2668,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if anchorMatches && allSecondariesMatch {
-            debugLog("Arrangement: displays already correctly positioned for \(anchorSizeKey)")
-            return true
+            debugLog("Arrangement: displays already correctly positioned for \(anchorSize)")
+            return .inPlace
         }
 
-        debugLog("Arrangement: restoring positions for \(displaysToConfigure.count) display(s) on anchor \(anchorSizeKey)...")
+        debugLog("Arrangement: restoring positions for \(displaysToConfigure.count) display(s) on anchor \(anchorSize)...")
 
         suppressArrangementSaving(for: 4.0)
 
         var configRef: CGDisplayConfigRef?
         guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
             debugLog("Arrangement: begin display configuration failed")
-            return false
+            return .failed
         }
 
         let errAnchor = CGConfigureDisplayOrigin(config, anchorID, finalAnchorX, finalAnchorY)
         if errAnchor != .success {
             debugLog("Arrangement: configure origin failed for anchor \(anchorID) (\(errAnchor.rawValue))")
             CGCancelDisplayConfiguration(config)
-            return false
+            return .failed
         }
 
         for item in displaysToConfigure {
@@ -2560,7 +2694,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if err != .success {
                 debugLog("Arrangement: configure origin failed for display \(item.id) (\(err.rawValue))")
                 CGCancelDisplayConfiguration(config)
-                return false
+                return .failed
             }
             debugLog("Arrangement: placed display \(item.id) at (\(item.targetX), \(item.targetY))")
         }
@@ -2568,7 +2702,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let result = CGCompleteDisplayConfiguration(config, .forSession)
         let ok = (result == .success)
         debugLog("Arrangement: completed configuration -> \(ok ? "success" : "failed (\(result.rawValue))")")
-        return ok
+        return ok ? .inPlace : .failed
     }
 
     /// Make the given display the main display (the one that owns the menu bar).
@@ -3147,6 +3281,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         currentVirtualID = virtualID
         virtualDisplayConfig = config
         virtualModeFixTimes = []
+        mirroredPanelHasVirtualSize = false
 
         StatusWindowController.shared.updateStatus("Configuring display mirror...")
 
@@ -3233,6 +3368,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             currentPresetName = "\(config.logicalWidth)x\(config.logicalHeight)"
             targetExternalDisplayID = externalID  // Track target for disconnect detection
             UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)  // Reset failure counter
+            wasDisconnected = false  // The preset is on, nothing waits for a monitor
+            UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
             saveMonitorFingerprint(externalID)
             if !streamActive { scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate) }
             StatusWindowController.shared.updateStatus("HiDPI enabled: \(config.logicalWidth)x\(config.logicalHeight)")
@@ -3623,13 +3760,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // With multiple externals, prefer the monitor the saved preset was
         // applied to — otherwise the fingerprint check can pass on one display
-        // while setup mirrors a different one.
-        if let bound = candidates.first(where: { displayMatchesSavedFingerprint($0.id) }) {
+        // while setup mirrors a different one. Two displays can match: a G9 on two
+        // cables, or two monitors of one model. Stay on the one in use then, or
+        // take the one with the same product ID and serial number.
+        let matching = candidates.filter { displayMatchesSavedFingerprint($0.id) }
+        if let bound = matching.first(where: { isActive && $0.id == targetExternalDisplayID })
+            ?? matching.first(where: { displayIsExactlyTheSavedOne($0.id) }) ?? matching.first {
             debugLog("  -> Selected external display: \(bound.id) (matches saved monitor fingerprint)")
             return bound.id
         }
 
-        if let best = candidates.first {
+        if let best = candidates.first(where: { canHoldMirror($0.id) }) {
             debugLog("  -> Selected external display: \(best.id) (\(best.size.width)mm wide)")
             return best.id
         }
@@ -3661,7 +3802,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Vendor must match; then model OR EDID serial. The G9 57 reports a
     /// different product ID depending on the negotiated display mode
     /// (observed 29814 vs 29818 on the same panel), so model alone would
-    /// wrongly block auto-restore. Serial is the stable identifier.
+    /// wrongly block auto-restore. Serial is the stable identifier. On a link
+    /// that gives no serial, the known product IDs of the G9 57 count as one.
+    /// Of two monitors of one model, the one that was next to the saved one is
+    /// another monitor.
     func displayMatchesSavedFingerprint(_ displayID: CGDirectDisplayID) -> Bool {
         guard UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil else { return false }
         let savedVendor = UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey)
@@ -3669,9 +3813,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let savedSerial = UserDefaults.standard.integer(forKey: kBoundMonitorSerialKey)
 
         guard Int(CGDisplayVendorNumber(displayID)) == savedVendor else { return false }
-        if Int(CGDisplayModelNumber(displayID)) == savedModel { return true }
+        let model = CGDisplayModelNumber(displayID)
         let serial = Int(CGDisplaySerialNumber(displayID))
-        return savedSerial != 0 && serial != 0 && serial == savedSerial
+        let otherSerial = savedSerial != 0 && serial != 0 && serial != savedSerial
+        if Int(model) == savedModel { return !(otherSerial && wasNextToTheMonitor(displayID)) }
+        if savedSerial != 0 && serial != 0 { return !otherSerial }
+        return savedVendor == 0x4C2D && MonitorContext.g9ProductIDs.contains(model)
+            && MonitorContext.g9ProductIDs.contains(UInt32(truncatingIfNeeded: savedModel))
+    }
+
+    /// The keys of the saved arrangements name the displays next to the monitor.
+    func wasNextToTheMonitor(_ displayID: CGDirectDisplayID) -> Bool {
+        let fingerprint = displayFingerprint(displayID)
+        return savedArrangements().keys.contains { $0.components(separatedBy: " ").dropFirst().contains(fingerprint) }
+    }
+
+    func displayIsExactlyTheSavedOne(_ displayID: CGDirectDisplayID) -> Bool {
+        return Int(CGDisplayVendorNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey)
+            && Int(CGDisplayModelNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorModelKey)
+            && Int(CGDisplaySerialNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorSerialKey)
+    }
+
+    /// While a preset is active, only the monitor that it was applied to can hold
+    /// the mirror. Another external monitor does not replace it.
+    func canHoldMirror(_ displayID: CGDirectDisplayID) -> Bool {
+        return !isActive || UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) == nil
+            || displayMatchesSavedFingerprint(displayID)
     }
 
     func connectedMonitorMatchesSavedPreset() -> Bool {
