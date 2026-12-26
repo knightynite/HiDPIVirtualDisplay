@@ -115,23 +115,13 @@ class LaunchAgentManager {
         return true
     }
 
+    /// Remove the launch agent plist. There is no `launchctl unload` here: when
+    /// launchd started this app, this process is the job, and an unload ends it
+    /// before the file is gone. The setting then stayed on. Without the file,
+    /// launchd forgets the job at the next login. Until then the job stays
+    /// loaded, and launchd still starts the app again after the exit in
+    /// relaunchApp(). A quit ends the app for good, as before.
     func uninstall() -> Bool {
-        // Unload the agent first
-        let unload = Process()
-        unload.launchPath = "/bin/launchctl"
-        unload.arguments = ["unload", plistPath]
-        do {
-            try unload.run()
-            unload.waitUntilExit()
-            if unload.terminationStatus != 0 {
-                debugLog("launchctl unload returned status \(unload.terminationStatus)")
-                // Agent might not be loaded (e.g., fresh install before reboot) — continue with file removal
-            }
-        } catch {
-            debugLog("launchctl unload failed to run: \(error)")
-        }
-
-        // Remove the plist file
         do {
             try FileManager.default.removeItem(atPath: plistPath)
             debugLog("Launch agent uninstalled")
