@@ -756,7 +756,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kBoundMonitorSerialKey = "boundMonitorSerial"
     private let kSavedDisplayArrangementsKey = "savedDisplayArrangements"
     private let kSavedMainDisplayFingerprintKey = "savedMainDisplayFingerprint"
-    private let kEnableNotchMenuBarKey = "enableNotchMenuBar"
+    private let kEnableNotchMenuBarKey = "enableNotchMenuBar"  // Experimental: a virtual display with a notch, see notchMenuBarWanted()
     private var saveArrangementTimer: Timer?
     private var suppressArrangementSaveUntil: Date = .distantPast
     /// True while an arrangement restore waits because another app holds a mode
@@ -845,8 +845,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let button = statusItem?.button {
             button.image = NSImage(systemSymbolName: "display", accessibilityDescription: "HiDPI Display")
         }
-
-        VirtualDisplayManager.shared().notchMenuBarEnabled = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
 
         // Restore wasDisconnected state from UserDefaults (persists across restart)
         wasDisconnected = UserDefaults.standard.bool(forKey: kWasDisconnectedKey)
@@ -2053,11 +2051,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keepPrimaryItem.state = UserDefaults.standard.bool(forKey: kKeepPrimaryDisplayKey) ? .on : .off
         settingsMenu.addItem(keepPrimaryItem)
 
-        let notchMenuItem = NSMenuItem(title: "notch menu bar", action: #selector(toggleNotchMenuBar(_:)), keyEquivalent: "")
-        notchMenuItem.target = self
-        notchMenuItem.state = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey) ? .on : .off
-        settingsMenu.addItem(notchMenuItem)
-
         let autoUpdateItem = NSMenuItem(title: "Check for Updates Automatically", action: #selector(toggleAutoUpdate(_:)), keyEquivalent: "")
         autoUpdateItem.target = self
         autoUpdateItem.state = UpdateChecker.shared.autoCheckEnabled ? .on : .off
@@ -2080,6 +2073,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             streamItem.toolTip = "Shows the virtual display with a screen stream. No pink flashes in tests. Uses more GPU, needs Screen Recording permission, and shows about 100 updates each second."
             settingsMenu.addItem(streamItem)
         }
+
+        for item in notchMenuBarItems() { settingsMenu.addItem(item) }
 
         settingsMenu.addItem(NSMenuItem.separator())
 
@@ -2255,27 +2250,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // for the next mirror setup or wake.
         if newValue {
             applyPrimaryDisplayPreference()
-        }
-        rebuildMenu()
-    }
-
-    @objc func toggleNotchMenuBar(_ sender: NSMenuItem) {
-        let current = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
-        let newValue = !current
-        UserDefaults.standard.set(newValue, forKey: kEnableNotchMenuBarKey)
-        VirtualDisplayManager.shared().notchMenuBarEnabled = newValue
-        sender.state = newValue ? .on : .off
-        debugLog("notch menu bar set to: \(newValue)")
-
-        if isActive || hasOrphanedVirtualDisplay() {
-            debugLog("Active display present, relaunching to apply notch menu bar setting...")
-            saveCurrentDisplayArrangement(force: true)
-            isRestarting = true
-            StatusWindowController.shared.show(message: "Applying notch menu bar setting...")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
-                relaunchApp()
-            }
-            return
         }
         rebuildMenu()
     }
@@ -3132,6 +3106,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // This lets ColorSync use an identity transform instead of doing expensive
         // per-frame color conversion that was causing WindowServer deadlocks.
         let manager = VirtualDisplayManager.shared()
+        manager.notchMenuBarEnabled = notchMenuBarWanted()
         debugLog("Calling createVirtualDisplay (matching display \(externalID))...")
         let virtualID = manager.createVirtualDisplay(
             withWidth: config.width,
@@ -3143,6 +3118,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             matchingDisplay: externalID
         )
         debugLog("createVirtualDisplay returned: \(virtualID)")
+        if let reason = manager.notchFailure { debugLog("Notch menu bar: did not work, made the normal display (\(reason))") }
 
         if virtualID == 0 || virtualID == UInt32.max {
             debugLog("ERROR: Failed to create virtual display (returned \(virtualID))")
@@ -3529,6 +3505,73 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         rebuildMenu()
     }
 
+    // MARK: - Notch menu bar (experimental)
+
+    /// True when the next virtual display is to be the notch display. The two
+    /// experimental options were never run together, so the stream option wins.
+    func notchMenuBarWanted() -> Bool {
+        guard UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey) else { return false }
+        debugLog("Notch menu bar (experimental): \(streamWanted() ? "not used, the stream option is on" : "on")")
+        return !streamWanted()
+    }
+
+    /// The row in the Settings menu, and a line below it when the option cannot
+    /// work now. Nothing on a macOS without the private classes for it.
+    func notchMenuBarItems() -> [NSMenuItem] {
+        guard VirtualDisplayManager.notchMenuBarAvailable() else { return [] }
+        let isOn = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
+        let item = NSMenuItem(title: "Notch Menu Bar (Experimental)", action: streamWanted() ? nil : #selector(toggleNotchMenuBar(_:)), keyEquivalent: "")
+        item.target = self
+        item.state = isOn ? .on : .off
+        item.toolTip = "Makes a virtual display with a notch, so macOS gives it the tall menu bar of a MacBook. Uses private macOS classes. A full-screen app can keep a black bar at the top."
+
+        var note: String?
+        if streamWanted() {
+            note = "Not available with the stream option"
+        } else if isOn && panelOwnModeStatus() != nil {
+            note = "No effect now: this panel mode has no virtual display"
+        } else if isOn && currentVirtualID != 0 && VirtualDisplayManager.shared().notchFailure != nil {
+            note = "Did not work: the normal virtual display is in use"
+        }
+        guard let title = note else { return [item] }
+        let noteItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        noteItem.isEnabled = false
+        noteItem.indentationLevel = 1
+        return [item, noteItem]
+    }
+
+    @objc func toggleNotchMenuBar(_ sender: NSMenuItem) {
+        let newValue = !UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)
+        UserDefaults.standard.set(newValue, forKey: kEnableNotchMenuBarKey)
+        debugLog("Notch menu bar (experimental): \(newValue)")
+        // As for the stream option: a virtual display stays what it is, so restart
+        // and let the restore apply the preset again. A setup in progress read the
+        // old value, so it gets the same treatment.
+        if (isActive && currentVirtualID != 0) || isSettingUp {
+            saveCurrentDisplayArrangement()  // does nothing while a setup runs
+            isRestarting = true
+            StatusWindowController.shared.show(message: newValue ? "Changing to the notch menu bar..." : "Changing to the normal menu bar...")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
+                relaunchApp()
+            }
+            return
+        }
+        rebuildMenu()
+    }
+
+    /// For bug reports: what macOS reports for the notch display, and the space it
+    /// keeps for the notch at the top. 0 points means a normal menu bar.
+    func logNotchDisplay() {
+        guard VirtualDisplayManager.shared().notchDisplayInUse else { return }
+        let id = currentVirtualID
+        let screen = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == id
+        }
+        debugLog(String(format: "  Notch display %u: IDs %04X %04X %04X, built-in %d, known as ours: %@, space for the notch: %@", id,
+                        CGDisplayVendorNumber(id), CGDisplayModelNumber(id), CGDisplaySerialNumber(id), CGDisplayIsBuiltin(id),
+                        isOurVirtualDisplay(id) ? "yes" : "NO", screen.map { "\($0.safeAreaInsets.top) points" } ?? "no screen found"))
+    }
+
     func verifyBackingScale(externalID: CGDirectDisplayID, config: PresetConfig) {
         var actualScale: CGFloat = 0
         var matchedScreen: NSScreen?
@@ -3567,6 +3610,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let visibleFrame = screen.visibleFrame
             debugLog("  Screen frame: \(frame.width)x\(frame.height), visible: \(visibleFrame.width)x\(visibleFrame.height)")
         }
+        logNotchDisplay()
 
         // Not HiDPI and the panel is not mirroring our display: the mirror did
         // not hold. Look again once things have settled before undoing it.
