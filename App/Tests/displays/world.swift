@@ -311,7 +311,7 @@ final class App {
     var arrangementRestorePending = false, arrangementRestoreRequests = 0, arrangementWaitLogged = false
     var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
-    var panelOwnModeNote: (UInt32, Int, Int, Int, String)?
+    var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
     // The parts that this test does not look at.
     var streamActive = false, streamFallbackPending = false, streamSavedPanelMode: Int?
     func streamWanted() -> Bool { false }

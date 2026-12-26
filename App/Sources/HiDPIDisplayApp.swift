@@ -895,10 +895,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showAnotherCopyRuns() {
         let alert = NSAlert()
         alert.messageText = "Another G9 Helper Is Running"
-        alert.informativeText = "This copy closes now. After an update, the other one is the old version.\n\n1. Choose Quit in the G9 Helper menu.\n2. Open G9 Helper again and choose your preset."
+        alert.informativeText = "After an update, the other one is the old version.\n\n1. Click OK. This copy closes.\n2. Choose Quit in the G9 Helper menu.\n3. If you opened this copy from the disk image, drag it to Applications and replace the old one.\n4. Open G9 Helper from Applications and choose your preset again."
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
+        secondCopyMessageIsOpen = true
         alert.runModal()
+        secondCopyMessageIsOpen = false
+    }
+
+    /// Cmd+Q works while the message is open. This copy has no display then, and the
+    /// teardown would end the mirror of the other copy.
+    private var secondCopyMessageIsOpen = false
+
+    private func otherCopies() -> [NSRunningApplication] {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return [] }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -907,14 +919,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // virtual displays and mirroring. exit() directly — NSApp.terminate
         // would run applicationWillTerminate and tear down the OTHER
         // instance's mirror.
-        if let bundleID = Bundle.main.bundleIdentifier {
-            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
-            if !others.isEmpty {
-                debugLog("Another instance is already running (pid \(others[0].processIdentifier)) — exiting")
-                if runsFromAnotherFile(others[0].processIdentifier) { showAnotherCopyRuns() }
-                exit(0)
-            }
+        if let other = otherCopies().first {
+            debugLog("Another instance is already running (pid \(other.processIdentifier))")
+            guard runsFromAnotherFile(other.processIdentifier) else { exit(0) }
+            showAnotherCopyRuns()
+            // With the message open, macOS starts no other copy. So when the user chose
+            // Quit in the other one, this copy stays, or no G9 Helper runs at all.
+            if !otherCopies().isEmpty { exit(0) }
+            debugLog("The other instance has ended, this one stays")
         }
 
         rotateLogFileIfNeeded()
@@ -2066,6 +2078,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if secondCopyMessageIsOpen { return }
         debugLog("App terminating - cleaning up...")
 
         // Stop monitoring

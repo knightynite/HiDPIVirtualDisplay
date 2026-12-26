@@ -1,7 +1,7 @@
 #!/bin/bash
 # A second copy of the app closes itself. It shows a message when the first copy runs from
-# another file, which is the case after an update. This runs the function that decides it
-# against real processes. The app itself does not start.
+# another file, which is the case after an update in the Finder. This runs the function that
+# decides it against real processes. The app itself does not start.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SOURCE=${APP_SOURCE:-Sources/HiDPIDisplayApp.swift}
@@ -34,9 +34,14 @@ check "a copy from another folder, for example the disk image" message "$tmp/pro
 mv "$tmp/Applications/app" "$tmp/Trash/app"; cp "$tmp/program" "$tmp/Applications/app"
 check "update in the Finder, the old version is in the Trash" message "$tmp/Applications/app"
 rm "$tmp/Trash/app"
-check "update with Homebrew, the old version is moved and deleted" message "$tmp/Applications/app"
+check "the same, and the Trash is empty" message "$tmp/Applications/app"
 finish
 check "the first copy ended in the meantime" silent "$tmp/Applications/app"
+# A limit: for a file that was deleted, macOS gives the old path, and the new version is there.
+start
+rm "$tmp/Applications/app"; cp "$tmp/program" "$tmp/Applications/app"
+check "update with Homebrew, the new version is at the path of the deleted one" silent "$tmp/Applications/app"
+finish
 
 echo "$failures failures in $checks checks"
 [ "$failures" = 0 ]
