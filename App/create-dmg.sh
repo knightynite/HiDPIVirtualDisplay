@@ -105,14 +105,21 @@ USAGE
 3. Choose a resolution preset
 4. Wait a few seconds for configuration
 
+UPDATE
+1. Click the menu bar icon and select "Quit"
+2. Drag the new app to the Applications folder and replace the old one
+3. Launch it and choose your preset again
+
 AUTO-START (Recommended)
-For automatic startup and crash recovery, run in Terminal:
-  cd /path/to/HiDPIVirtualDisplay/App
-  ./install-launchd.sh install
+For automatic startup and crash recovery, click the menu bar icon
+and turn on Settings > Start at Login. It works from the next login.
 
 UNINSTALL
-1. Click the menu bar icon and select "Quit"
-2. Drag the app from Applications to Trash
+1. Click the menu bar icon and turn off Settings > Start at Login.
+   If the app closes, open it again and repeat this step until the
+   check mark is gone.
+2. Click the menu bar icon and select "Quit"
+3. Drag the app from Applications to Trash
 
 More info: https://github.com/knightynite/HiDPIVirtualDisplay
 
