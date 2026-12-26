@@ -102,6 +102,7 @@ enum World {
     static var virtualDisplaysEndAtOnce = true   // or only with the process
     static var mirrorFails: Set<String> = []
     static var mirrorFailures = 0                // the next n attempts fail
+    static var refusalsAreChanges = false        // an attempt that fails sets the mode of the monitor and sets it back
     static var modeCorrectionWorks = true
     static var starts = 0
     static var mirrorCalls: [(time: Double, name: String)] = [], mirrorAttempts = 0
@@ -111,7 +112,7 @@ enum World {
 
     static func reset() {
         displays = []; app = nil; nextVirtualID = 100; notifications = [0.1]; virtualDisplaysEndAtOnce = true
-        mirrorFails = []; mirrorFailures = 0; modeCorrectionWorks = true; starts = 0; mirrorCalls = []; mirrorAttempts = 0
+        mirrorFails = []; mirrorFailures = 0; refusalsAreChanges = false; modeCorrectionWorks = true; starts = 0; mirrorCalls = []; mirrorAttempts = 0
         placementsDuringOtherApp = 0; placementsAsleep = 0; placements = 0; overlaps = []; macOSLayout = defaultLayout
         logLines = []
         Clock.events = []; Clock.process += 1
@@ -279,6 +280,7 @@ final class VirtualDisplayManager {
         if World.mirrorFails.contains(name) || World.mirrorFailures > 0 {
             World.mirrorFailures = max(0, World.mirrorFailures - 1)
             note("macOS", "the mirror to \(name) fails")
+            if World.refusalsAreChanges && World.mirrorAttempts < 400 { World.notify("the mode of \(name) was changed and changed back") }   // an end also for code that never makes a pause
             return false
         }
         World.displays[t].mirrors = source
@@ -309,7 +311,7 @@ final class App {
     var boundPanelHasAdaptiveSync = false, boundPanelPinRate = 0.0, boundPanelNativeWidth = 0, boundPanelNativeHeight = 0
     var saveArrangementTimer: Timer?, suppressArrangementSaveUntil: Date = .distantPast
     var arrangementRestorePending = false, arrangementRestoreRequests = 0, arrangementWaitLogged = false
-    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0
+    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0, mirrorRefusals: [Date] = []
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
     var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
     // The parts that this test does not look at.

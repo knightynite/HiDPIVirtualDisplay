@@ -105,6 +105,10 @@ func monitorCases() {
     scenario("one monitor: macOS refuses the mirror for an hour, no dropout and no display change") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID, before = World.mirrorAttempts
         World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); after(3600)
         expect(World.mirrorAttempts - before <= 20, "\(World.mirrorAttempts - before) attempts"); World.mirrorFails = []; after(270); expectSetup("later", below); expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    scenario("one monitor: macOS refuses the mirror for 10 minutes, and each attempt is a display change") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID, before = World.mirrorAttempts
+        World.mirrorFails = ["G9"]; World.refusalsAreChanges = true; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (3840, 1080) }; World.macOSLayout(); World.notify("the game starts"); after(630)
+        expect(World.mirrorAttempts - before <= 30, "\(World.mirrorAttempts - before) attempts"); World.mirrorFails = []; World.change("G9") { $0.sizeOfOtherApp = nil }; let end = Clock.now; World.notify("the game ends")
+        after(60); expectMirror(after: end, within: 2); expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") }
     scenario("one monitor: the virtual display is gone, the G9 stays") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID
         World.displays.removeAll { $0.id == id }; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("macOS removes the virtual display"); after(45)
         expectSetup("later", below); expect(World.app!.currentVirtualID != id, "the old virtual display") }
@@ -114,6 +118,9 @@ func monitorCases() {
         expect(World.nextVirtualID <= 103, "\(World.nextVirtualID - 100) setups"); expectIdle("later") }
     scenario("one monitor: Auto-Apply on Reconnect is off") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
         World.unplug("G9"); after(60); World.plug(G9); after(90); expectIdle("back") }
+    scenario("two monitors: Auto-Apply is off, the G9 goes away, the Mac sleeps, a log out, the G9 is back at the log in") { start([DELL, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
+        World.unplug("G9"); after(40); screensSleep(); after(60); macWakes(); after(30); World.app?.applicationWillTerminate(Notification(name: Notification.Name("end"))); World.endApp(); quietly { World.plug(G9) }
+        World.startApp(); after(60); expectSetup("after the log in") }
     scenario("one monitor: the user switched HiDPI off") { start([LAPTOP, G9]); World.app!.disableHiDPIAction(); after(60); expectIdle("off")
         World.unplug("G9"); after(60); World.plug(G9); after(90); expectIdle("back") }
     scenario("one monitor: another preset") { start([LAPTOP, G9], below); let t = Clock.now; choose(otherPreset); after(60); expectSetup("on"); expectMirror(after: t, within: 25)

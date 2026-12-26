@@ -837,6 +837,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// returns, with places of its own for the other displays.
     private var monitorWasAway = false
     private var looksWithoutMirror = 0   // 30-second looks in a row that found monitorWasAway
+    private var mirrorRefusals: [Date] = []   // when macOS refused to attach the mirror again
 
     func suppressArrangementSaving(for seconds: TimeInterval = 4.0) {
         suppressArrangementSaveUntil = Date().addingTimeInterval(seconds)
@@ -1279,7 +1280,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// and the reconnect handling needs this mark to bring it back with the monitor.
     func waitForMonitorAfterWake() {
         isSettingUp = false
-        if isActive { return }
+        // With Auto-Apply off nothing waits for the monitor, and the mark would only stop
+        // the restore at the next start of the app.
+        if isActive || !UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) { return }
         wasDisconnected = true
         UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
     }
@@ -1341,13 +1344,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return true
         }
+        // An attempt that macOS refuses can set the mode of the monitor and set it back.
+        // That is a display change too, and it starts the next attempt. So make a pause
+        // after five refusals in 20 s. The 30-second look goes on.
+        let now = Date()
+        mirrorRefusals.removeAll { now.timeIntervalSince($0) > 20 }
+        if mirrorRefusals.count >= 5 { return false }
         debugLog("Mirror link broken — re-attaching \(currentVirtualID) -> \(physical) without rebuild")
         let manager = VirtualDisplayManager.shared()
         let rate = getDisplayRefreshRate(physical)
         logReturnedPanel(physical, rate: rate)
         let ok = manager.mirrorDisplay(currentVirtualID, toDisplay: physical, atRate: rate)
         debugLog("Re-attach mirror result: \(ok)")
-        if ok {
+        if !ok {
+            mirrorRefusals.append(now)
+            if mirrorRefusals.count == 5 { debugLog("Mirror refused 5 times in 20 s, making a pause") }
+        } else {
+            mirrorRefusals = []
             targetExternalDisplayID = physical
             scheduleAdaptiveSyncRepin(target: physical, rate: rate)
             if afterStream {
