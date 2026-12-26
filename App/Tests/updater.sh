@@ -23,10 +23,13 @@ let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDoma
 guard downloads.path == home + "/Downloads" else { print("Stopped: this is not the temporary Downloads folder"); exit(2) }
 
 // ---- Stand-ins for what the updater uses
+setvbuf(stdout, nil, _IOLBF, 0)
 let lock = NSLock()
 var log: [String] = [], opened: [URL] = [], alerts: [(title: String, text: String)] = []
-var events = 0, openAlerts = 0, alertSeconds = 0.05
-func debugLog(_ message: String) { lock.lock(); log.append(message); events += 1; lock.unlock() }
+var events = 0, lastEvent = "", openAlerts = 0
+var userAnswers = { true }          // asked again and again while a message is open
+func event(_ text: String, _ change: () -> Void = {}) { lock.lock(); change(); events += 1; lastEvent = text; lock.unlock() }
+func debugLog(_ message: String) { event(message) { log.append(message) } }
 struct StatusWindowController {
     static let shared = Self()
     func show(message: String) {}
@@ -51,12 +54,13 @@ final class NSAlert {
     var messageText = "", informativeText = "", alertStyle = Style.informational
     func addButton(withTitle title: String) {}
     @discardableResult func runModal() -> NSApplication.ModalResponse {
-        alerts.append((messageText, informativeText)); events += 1
+        event(messageText) { alerts.append((messageText, informativeText)) }
         let window = NSWindow(contentRect: NSRect(x: -30000, y: -30000, width: 1, height: 1), styleMask: .borderless, backing: .buffered, defer: true)
         window.alphaValue = 0
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
-        let end = Timer(timeInterval: alertSeconds, repeats: false) { _ in
+        let end = Timer(timeInterval: 0.05, repeats: true) { _ in
+            guard userAnswers() else { return }
             NSApp.stopModal()
             NSApp.postEvent(NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
                                                context: nil, subtype: 0, data1: 0, data2: 0)!, atStart: true)
@@ -64,7 +68,8 @@ final class NSAlert {
         RunLoop.main.add(end, forMode: .modalPanel)
         openAlerts += 1
         NSApp.runModal(for: window)
-        openAlerts -= 1; events += 1
+        end.invalidate()
+        openAlerts -= 1; event(messageText + ", answered")
         window.orderOut(nil)
         return .alertFirstButtonReturn
     }
@@ -106,18 +111,23 @@ func release(_ version: String, fileName: String = fileName) -> Reply {
 }
 let errorPage = "{\"message\":\"Not Found\",\"documentation_url\":\"https://docs.github.com/\"}".data(using: .utf8)!
 /// One check for updates from the start to the last message. The version of this program is 0.0.0.
+/// The answer to a request can take seconds on a busy Mac. A check without an answer ends after 30 seconds.
 func run(_ api: Reply, file: Reply = Reply(), manual: Bool = true, olderFile: String? = nil) {
-    (log, opened, alerts) = ([], [], [])
+    (log, opened, alerts, lastEvent) = ([], [], [], "")
     UserDefaults.standard.values = [:]
     try? FileManager.default.removeItem(at: savedFile)
     if let text = olderFile { try! text.write(to: savedFile, atomically: true, encoding: .utf8) }
     (releaseReply, fileReply) = (api, file)
     if manual { UpdateChecker.shared.checkForUpdatesManually() } else { UpdateChecker.shared.checkForUpdatesInBackground() }
     var last = -1, quiet = 0
+    let limit = Date(timeIntervalSinceNow: 30)
     while quiet < 4 {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
-        quiet = events == last && openAlerts == 0 ? quiet + 1 : 0
+        lock.lock()
+        let waits = lastEvent.isEmpty || lastEvent == "Manual update check initiated" || lastEvent.hasPrefix("Downloading: ")
+        quiet = events == last && openAlerts == 0 && (!waits || Date() > limit) ? quiet + 1 : 0
         last = events
+        lock.unlock()
     }
 }
 
@@ -152,12 +162,18 @@ for (name, path) in [("a file without a signature", home + "/plain.txt"), ("an a
 }
 
 // The app brings the saved preset back with a block of the main queue. An open offer must not stop it.
-var ranWithOpenOffer = false
-alertSeconds = 0.8
-DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ranWithOpenOffer = openAlerts > 0 }
+var ranWithOpenOffer = false, looks = true
+func look() {
+    ranWithOpenOffer = ranWithOpenOffer || openAlerts > 0
+    if looks { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: look) }
+}
+let started = Date()
+userAnswers = { ranWithOpenOffer || Date().timeIntervalSince(started) > 5 }
+look()
 run(release("9.9.9"), file: Reply(status: 404), manual: false)
 check("the main queue goes on while the offer is open", ranWithOpenOffer)
-alertSeconds = 0.05
+looks = false
+userAnswers = { true }
 
 if CommandLine.arguments.count > 1 {
     let dmg = try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
