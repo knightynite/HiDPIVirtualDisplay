@@ -19,6 +19,7 @@ struct MonitorContext {
     var vendor: UInt32 = 0
     var model: UInt32 = 0
     var hiDPIActive = false
+    var streamActive = false               // the stream shows the virtual display, not a mirror
     var virtualWidth = 0                   // framebuffer pixels of the virtual display
     var virtualHeight = 0
     var nativeWidth = 0                    // panel native pixels (0 = unknown)
@@ -358,6 +359,8 @@ struct ArtifactRisk {
 
     static func estimate(_ context: MonitorContext, baseChip: Bool) -> ArtifactRisk {
         var risk = ArtifactRisk()
+        // The numbers are for the mirror. The stream does not use one.
+        guard !context.streamActive else { return risk }
         guard context.hiDPIActive, context.virtualWidth > 0, context.refreshRate > 0 else { return risk }
         let rate = Int(context.refreshRate.rounded())
         let pixelRate = Double(context.virtualWidth) * Double(context.virtualHeight) * context.refreshRate / 1e9
@@ -572,7 +575,10 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
             lines.append("Link: not reported by macOS for this connection")
         }
 
-        if risk.level != .none || gpu != nil { lines.append(nil) }
+        if risk.level != .none || context.streamActive || gpu != nil { lines.append(nil) }
+        if context.streamActive {
+            lines.append("Stream in Place of Mirror is on. It shows the virtual display without the mirror")
+        }
         if risk.level != .none {
             lines.append((risk.level == .high ? "⚠ " : "") + risk.headline)
             for line in risk.advice { lines.append("   " + line) }

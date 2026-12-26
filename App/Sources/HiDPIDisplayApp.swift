@@ -2211,6 +2211,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         context.vendor = CGDisplayVendorNumber(panel)
         context.model = CGDisplayModelNumber(panel)
         context.hiDPIActive = mirrored && currentVirtualID != 0
+        context.streamActive = context.hiDPIActive && streamActive
 
         var width = 0, height = 0
         if mirrored && boundPanelNativeWidth > 0 {
