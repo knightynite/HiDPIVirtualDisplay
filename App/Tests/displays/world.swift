@@ -91,6 +91,7 @@ struct Display {
     var deepMirror = false                       // macOS takes it out of the display list in the mirror
     var x = 0, y = 0, online = true, mirrors: UInt32 = 0
     var sizeOfOtherApp: (Int, Int)?              // another app holds a mode of its own
+    var captured = false                         // another app has it for itself: no mirror and no other mode (measured on macOS 27.2)
     var sizeInMirror: (Int, Int)?                // in the mirror it does not get the size of the virtual display
     var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
@@ -209,6 +210,7 @@ struct Mode { let width: Int, height: Int, pixelWidth: Int, refreshRate: Double 
 func DisplayMode(_ id: UInt32) -> Mode? {
     display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width), refreshRate: $0.rate) }
 }
+func VDMDisplayIsCaptured(_ id: UInt32) -> Bool { display(id)?.captured == true }
 func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -> Bool {
     guard let d = display(id), d.online else { return false }
     width = Int(d.native.width); height = Int(d.native.height)
@@ -277,7 +279,7 @@ final class VirtualDisplayManager {
         guard let t = World.index(target), World.displays[t].online, World.index(source) != nil else { return false }
         let name = World.displays[t].name
         World.mirrorAttempts += 1
-        if World.mirrorFails.contains(name) || World.mirrorFailures > 0 {
+        if World.mirrorFails.contains(name) || World.mirrorFailures > 0 || World.displays[t].captured || World.displays.contains(where: { $0.id == source && $0.captured }) {
             World.mirrorFailures = max(0, World.mirrorFailures - 1)
             note("macOS", "the mirror to \(name) fails")
             if World.refusalsAreChanges && World.mirrorAttempts < 400 { World.notify("the mode of \(name) was changed and changed back") }   // an end also for code that never makes a pause
@@ -336,7 +338,7 @@ final class App {
     }
     // Another app can set a small mode on the virtual display. The real function puts the mode back.
     @discardableResult func ensureVirtualDisplayMode() -> Bool {
-        guard World.modeCorrectionWorks, let config = virtualDisplayConfig, let i = World.index(currentVirtualID),
+        guard World.modeCorrectionWorks, let config = virtualDisplayConfig, let i = World.index(currentVirtualID), !World.displays[i].captured,
               World.displays[i].width != Int(config.logicalWidth) else { return true }
         World.displays[i].width = Int(config.logicalWidth); World.displays[i].height = Int(config.logicalHeight)
         World.notify("the app puts the mode of the virtual display back")

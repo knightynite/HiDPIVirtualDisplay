@@ -1270,6 +1270,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        if isActive && anotherAppHoldsTheMonitor() {
+            debugLog("Wake: another app holds the monitor, the mirror waits for it")
+            isSettingUp = false
+            monitorWasAway = true
+            return
+        }
+
         // Case 3: virtual display gone (or re-mirror failed) — full rebuild.
         debugLog(">>> Wake: full rebuild required, restoring preset: \(preset)")
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
@@ -1776,10 +1783,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Some games in full screen capture the display. macOS refuses the mirror until
+    /// they end, also for a new virtual display, and the third failure of a setup ends
+    /// the preset. So the app must not rebuild then. The 30-second look tries again.
+    func anotherAppHoldsTheMonitor() -> Bool {
+        [findExternalDisplay() ?? 0, currentVirtualID].contains { $0 != 0 && VDMDisplayIsCaptured($0) }
+    }
+
     /// Virtual display didn't survive the dropout — full restore. The setup counts
     /// its failures and gives up after some of them.
     func rebuildAfterFailedMirror() {
         guard let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return }
+        if anotherAppHoldsTheMonitor() {
+            debugLog("Another app holds the monitor, the mirror waits for it")
+            monitorWasAway = true
+            return
+        }
         debugLog("Mirror unrecoverable after dropout — rebuilding")
         UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
         isSettingUp = true
@@ -2601,6 +2620,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // to a layout of its own. That layout is not the arrangement of the user.
         if isActive && currentVirtualID != 0 && !monitorShowsVirtualDisplay() {
             debugLog("Arrangement: save skipped, the monitor does not show the virtual display")
+            return
+        }
+        // A game can set another size on the virtual display. macOS then moves the
+        // other displays, until the size of the preset is back.
+        if isActive && !virtualDisplayHasPresetSize() {
+            debugLog("Arrangement: save skipped, the virtual display has another size")
             return
         }
 

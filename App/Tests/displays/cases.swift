@@ -109,6 +109,26 @@ func monitorCases() {
         World.mirrorFails = ["G9"]; World.refusalsAreChanges = true; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (3840, 1080) }; World.macOSLayout(); World.notify("the game starts"); after(630)
         expect(World.mirrorAttempts - before <= 30, "\(World.mirrorAttempts - before) attempts"); World.mirrorFails = []; World.change("G9") { $0.sizeOfOtherApp = nil }; let end = Clock.now; World.notify("the game ends")
         after(60); expectMirror(after: end, within: 2); expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    // A game that captures the monitor. macOS refuses the mirror until the game ends, also for a new virtual display.
+    for size in [nil, (3840, 1080)] as [(Int, Int)?] { for seconds in [30.0, 100, 3600] {
+        for how in ["", ", after 2 s without the monitor", ", after 9 s without the monitor", ", the Mac sleeps and wakes in that time", ", the virtual display goes away"] {
+            scenario("a game captures the monitor\(size == nil ? "" : " with another size") for \(Int(seconds)) s\(how)") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+                if how.hasPrefix(", after") { World.unplug("G9"); after(how.contains(" 2 s") ? 2 : 9); World.plug(G9) }
+                World.change("G9") { $0.mirrors = 0; $0.captured = true; $0.sizeOfOtherApp = size }; World.macOSLayout(); World.notify("the game starts")
+                if how.contains("sleeps") { after(10); screensSleep(); after(60); macWakes() }
+                if how.contains("goes away") { after(5); World.displays.removeAll { $0.id == id }; World.notify("the virtual display goes away") }
+                after(seconds); World.change("G9") { $0.captured = false; $0.sizeOfOtherApp = nil }; World.notify("the game ends"); after(60)
+                expectSetup("after the game", below, main: "laptop"); if !how.contains("goes away") { expect(World.app!.currentVirtualID == id, "a new virtual display") } } } } }
+    for seconds in [30.0, 300] { for how in ["", ", the monitor leaves for 5 s in that time", ", the Mac sleeps and wakes in that time"] {
+        scenario("a game captures the virtual display with another size for \(Int(seconds)) s\(how)") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+            func size(_ width: Int, _ height: Int, captured: Bool) { let i = World.index(id)!; World.displays[i].width = width; World.displays[i].height = height; World.displays[i].captured = captured; World.macOSLayout() }
+            func saved() -> [String] { (UserDefaults.standard.dictionary(forKey: "savedDisplayArrangements") ?? [:]).keys.sorted() }
+            let before = saved(); size(1600, 1200, captured: true); World.notify("the game starts"); after(20)
+            if how.contains("leaves") { World.unplug("G9"); after(5); World.plug(G9) }
+            if how.contains("sleeps") { screensSleep(); after(60); macWakes() }
+            after(seconds); if World.index(id) != nil { size(5120, 1440, captured: false) }; World.notify("the game ends"); after(60)
+            expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display")
+            expect(saved() == before, "places were saved for \(saved().filter { !before.contains($0) })") } } }
     scenario("one monitor: the virtual display is gone, the G9 stays") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID
         World.displays.removeAll { $0.id == id }; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("macOS removes the virtual display"); after(45)
         expectSetup("later", below); expect(World.app!.currentVirtualID != id, "the old virtual display") }

@@ -636,6 +636,19 @@ BOOL VDMNativePixelSize(CGDirectDisplayID displayID, size_t *outWidth, size_t *o
     return found;
 }
 
+// Deprecated since macOS 10.9 without a replacement. Resolved at runtime, so that
+// the app still starts on a macOS that does not have it.
+typedef boolean_t (*CGDisplayIsCapturedFn)(CGDirectDisplayID displayID);
+
+BOOL VDMDisplayIsCaptured(CGDirectDisplayID displayID) {
+    static CGDisplayIsCapturedFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (CGDisplayIsCapturedFn)dlsym(RTLD_DEFAULT, "CGDisplayIsCaptured");
+    });
+    return fn != NULL && fn(displayID) != 0;
+}
+
 // SkyLight's per-mode VRR query. The mode number it takes is the CGS mode
 // index, which CGDisplayModeGetIODisplayModeID returns on Apple Silicon.
 // On Intel the two ID spaces may differ, but the function bounds-checks the

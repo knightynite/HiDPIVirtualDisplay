@@ -130,6 +130,9 @@ final class Setup {
     func stopStream(restorePanel: Bool) { streamActive = false }
     // The notch menu bar option. See notch-menu-bar.sh.
     func notchMenuBarWanted() -> Bool { false }
+    // A game in full screen that captured the monitor. See displays.sh.
+    var monitorIsCaptured = false
+    func anotherAppHoldsTheMonitor() -> Bool { monitorIsCaptured }
 SWIFT
 sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitorAfterWake|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
@@ -327,6 +330,29 @@ for change in ["nothing waits", "a setup runs", "no monitor shows up", "the virt
     if !ok {
         failures += 1
         print("FAIL wake timer, \(change): checks=\(app.mirrorChecks) restarts=\(app.relaunches) waits=\(app.streamFallbackPending)")
+    }
+}
+// The Mac wakes and macOS refuses the mirror. When a game holds the monitor, a new virtual
+// display cannot help, so the app keeps the one it has. Without a game it makes a new one.
+for captured in [true, false] {
+    checks += 1
+    DispatchQueue.pending = []
+    let manager = VirtualDisplayManager.shared()
+    manager.created = nil
+    manager.destroyed = nil
+    let app = Setup()
+    app.isActive = true
+    app.isSettingUp = true
+    app.currentVirtualID = 42
+    app.monitorIsCaptured = captured
+    app.assessDisplayStateAfterWake(preset: "g9-57-4800x1350", attempt: 1, generation: 0)
+    var rounds = 0
+    while !DispatchQueue.pending.isEmpty && rounds < 20 { DispatchQueue.advance(); rounds += 1 }
+    let kept = manager.created == nil && manager.destroyed == nil && app.isActive && app.currentVirtualID == 42
+        && !app.isSettingUp && app.monitorWasAway && rounds == 0
+    if app.mirrorChecks != 1 || kept != captured || (!captured && manager.created == nil) {
+        failures += 1
+        print("FAIL wake, the monitor \(captured ? "is" : "is not") captured: checks=\(app.mirrorChecks) created=\(String(describing: manager.created)) destroyed=\(String(describing: manager.destroyed)) rounds=\(rounds)")
     }
 }
 print("\(failures) failures in \(checks) mirror transition checks")
