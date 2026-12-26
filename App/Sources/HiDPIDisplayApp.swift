@@ -785,6 +785,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let monitorMenu = MonitorMenuController()
     private weak var monitorControlsItem: NSMenuItem?
     private weak var otherAppItem: NSMenuItem?
+    private weak var endWaitItem: NSMenuItem?
     var presetWaitsForOtherApp = false, looksWithoutMonitor = 0
     var pickedMonitor: CGDirectDisplayID?   // the one that was there when the user picked the preset
 
@@ -1956,13 +1957,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // once. `open` then ran after 5 seconds, also against a process that was
         // still in its teardown, and nothing came back (measured once: a teardown
         // of 10 seconds across a sleep of the Mac). After this process ends, the
-        // helper belongs to launchd, and `pgrep` then sees a new instance.
+        // helper belongs to launchd, and `pgrep` then sees a new instance. It looks only
+        // at the processes of this user: another user of the Mac can have the app open too.
         let bundlePath = Bundle.main.bundlePath
         let task = Process()
         task.launchPath = "/bin/sh"
-        // The bundle path and the process ID are passed as $0 and $1, not spliced
-        // into the script, so a path with shell syntax cannot change the script.
-        task.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 120 ]; do /bin/sleep 0.5; i=$((i+1)); done; i=0; while [ $i -lt 10 ]; do /bin/sleep 0.5; /usr/bin/pgrep -x HiDPIDisplay >/dev/null && exit 0; i=$((i+1)); done; /usr/bin/open \"$0\"", bundlePath, String(ProcessInfo.processInfo.processIdentifier)]
+        // The bundle path, the process ID and the user ID are passed as $0, $1 and $2, not
+        // spliced into the script, so a path with shell syntax cannot change the script.
+        task.arguments = ["-c", "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt 120 ]; do /bin/sleep 0.5; i=$((i+1)); done; i=0; while [ $i -lt 10 ]; do /bin/sleep 0.5; /usr/bin/pgrep -U \"$2\" -x HiDPIDisplay >/dev/null && exit 0; i=$((i+1)); done; /usr/bin/open \"$0\"", bundlePath, String(ProcessInfo.processInfo.processIdentifier), String(getuid())]
         task.launch()
 
         // Run the same teardown applicationWillTerminate would (exit() bypasses
@@ -2293,6 +2295,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusItem.isEnabled = false
             menu.addItem(statusItem)
             addOtherAppItem(to: menu)
+            // A preset that only waits can be switched off too.
+            let disableItem = NSMenuItem(title: "Disable HiDPI", action: #selector(disableHiDPIAction), keyEquivalent: "")
+            disableItem.target = self
+            disableItem.isHidden = !presetWaitsForOtherApp
+            menu.addItem(disableItem)
+            endWaitItem = disableItem
             menu.addItem(NSMenuItem.separator())
         }
 
@@ -2511,6 +2519,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         monitorControlsItem?.isHidden = !g9IsPresent()
         otherAppItem?.isHidden = !waitsForOtherApp()
+        endWaitItem?.isHidden = !presetWaitsForOtherApp
     }
 
     /// True when the monitor is a Samsung G9. It writes nothing to the log,
