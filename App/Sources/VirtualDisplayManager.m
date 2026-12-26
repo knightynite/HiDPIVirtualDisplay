@@ -16,7 +16,7 @@
 
 // SkyLight's own classes for virtual displays, for the notch menu bar option.
 // They are private: the code finds them by name at run time and looks for every
-// method before it uses the first one, see VDMNotchMissingPart().
+// method and its types before it uses the first one, see VDMNotchMissingPart().
 struct SLVSizeFloat { float width; float height; };
 struct SLVSizeInt { uint32_t width; uint32_t height; };
 struct SLVPointFloat { float x; float y; };
@@ -114,19 +114,29 @@ static BOOL VDMIsOurVirtualDisplay(CGDirectDisplayID displayID) {
            CGDisplaySerialNumber(displayID) == kVDMNotchSerial && !CGDisplayIsBuiltin(displayID);
 }
 
-/// The first private class or method that the notch display needs and this macOS
-/// does not have. Nil when all of them are there.
+/// What the notch display needs and this macOS does not have: macOS 15, or a private
+/// class or method, with the types of the declarations above. Nil when all is there.
 static NSString *VDMNotchMissingPart(void) {
-    VDMSkyLightHandle();
-    const struct { const char *name; SEL method; } needed[] = {
-        { "SLVirtualDisplayConfiguration", @selector(initWithName:vendorID:productID:serialNumber:sizeInMillimeters:maximumSizeInPixels:chromaticities:error:) },
-        { "SLVirtualDisplayConfiguration", @selector(setSubtype:) },
-        { "SLVirtualDisplayMode", @selector(initWithSizeInPixels:sizeInPoints:refreshRate:error:) },
-        { "SLVirtualDisplaySettings", @selector(initWithNativeMode:preferredMode:optionalModes:rotations:error:) },
-        { "SLVirtualDisplay", @selector(initWithConfiguration:error:) },
-        { "SLVirtualDisplay", @selector(applySettings:error:) },
-        { "SLVirtualDisplay", @selector(displayID) },
-        { "SLVirtualDisplay", @selector(destroy) },
+    // The author of the option (#16) used it on macOS 15. Nobody has tried it on an
+    // older version, where a method with the same name could take other arguments.
+    if (@available(macOS 15.0, *)) {
+        VDMSkyLightHandle();
+    } else {
+        return @"the option needs macOS 15";
+    }
+    // A call with other types than in the declarations above can crash, and @try does
+    // not catch that. The app would then crash again after each start. The types are in
+    // the notation of the runtime, without the names of structs and the offsets.
+    const struct { const char *name; SEL method; const char *types; } needed[] = {
+        { "SLVirtualDisplayConfiguration", @selector(initWithName:vendorID:productID:serialNumber:sizeInMillimeters:maximumSizeInPixels:chromaticities:error:),
+          "@@:@QQQ{ff}{II}{{ff}{ff}{ff}{ff}}^@" },
+        { "SLVirtualDisplayConfiguration", @selector(setSubtype:), "v@:Q" },
+        { "SLVirtualDisplayMode", @selector(initWithSizeInPixels:sizeInPoints:refreshRate:error:), "@@:{II}{II}f^@" },
+        { "SLVirtualDisplaySettings", @selector(initWithNativeMode:preferredMode:optionalModes:rotations:error:), "@@:@@@Q^@" },
+        { "SLVirtualDisplay", @selector(initWithConfiguration:error:), "@@:@^@" },
+        { "SLVirtualDisplay", @selector(applySettings:error:), OBJC_BOOL_IS_BOOL ? "B@:@^@" : "c@:@^@" },  // arm64 : x86_64
+        { "SLVirtualDisplay", @selector(displayID), "I@:" },
+        { "SLVirtualDisplay", @selector(destroy), "v@:" },
     };
     for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); i++) {
         // A class that is not there is Nil, and Nil answers NO.
@@ -134,6 +144,15 @@ static NSString *VDMNotchMissingPart(void) {
         if (![cls instancesRespondToSelector:needed[i].method]) {
             return [NSString stringWithFormat:@"this macOS has no -[%s %@]",
                     needed[i].name, NSStringFromSelector(needed[i].method)];
+        }
+        const char *encoding = method_getTypeEncoding(class_getInstanceMethod(cls, needed[i].method));
+        NSMutableString *types = [NSMutableString stringWithUTF8String:encoding ?: ""];
+        [types replaceOccurrencesOfString:@"(?<=\\{)[^{=}]*=|[0-9]+" withString:@""
+                                  options:NSRegularExpressionSearch range:NSMakeRange(0, types.length)];
+        // Signed and unsigned are the lower and upper case of one letter, and the same for a call.
+        if (strcasecmp(types.UTF8String ?: "", needed[i].types) != 0) {
+            return [NSString stringWithFormat:@"this macOS has other types for -[%s %@]: %s",
+                    needed[i].name, NSStringFromSelector(needed[i].method), encoding];
         }
     }
     return nil;

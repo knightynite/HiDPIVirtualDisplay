@@ -38,7 +38,8 @@ BOOL VDMDisplayModeIsVRR(CGDirectDisplayID displayID, CGDisplayModeRef _Nullable
 /// a step fails, the method makes the normal display.
 @property (nonatomic, assign) BOOL notchMenuBarEnabled;
 
-/// Whether this macOS has the private classes and methods for the notch display.
+/// Whether this is macOS 15 or later with the private classes and methods for the
+/// notch display.
 + (BOOL)notchMenuBarAvailable;
 
 /// YES while the notch display is the current virtual display.

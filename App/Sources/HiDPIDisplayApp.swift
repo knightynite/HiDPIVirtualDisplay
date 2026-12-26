@@ -3525,7 +3525,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The row in the Settings menu, and a line below it when the option cannot
-    /// work now. Nothing on a macOS without the private classes for it.
+    /// work now. Nothing before macOS 15, or without the private classes for it.
     func notchMenuBarItems() -> [NSMenuItem] {
         guard VirtualDisplayManager.notchMenuBarAvailable() else { return [] }
         let isOn = UserDefaults.standard.bool(forKey: kEnableNotchMenuBarKey)

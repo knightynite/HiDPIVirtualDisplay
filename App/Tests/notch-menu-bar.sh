@@ -22,6 +22,7 @@ sed -nE 's/.*PresetConfig\(name: ("[^"]+"), width: ([0-9]+), height: ([0-9]+),.*
 
 cat > "$tmp/manager.m" <<'OBJC'
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 
 // What macOS reports for the display in the rule test.
 static uint32_t vendor, model, serial;
@@ -33,11 +34,22 @@ static boolean_t TestBuiltin(CGDirectDisplayID d) { return builtin; }
 static Class TestClass(NSString *name);
 static Class RealClass(NSString *name) { return NSClassFromString(name); }
 
+// The method that has other types on this macOS, and these types.
+static NSString *retyped;
+static const char *otherTypes;
+static const char *TestTypes(Method method) {
+    return [NSStringFromSelector(method_getName(method)) isEqual:retyped] ? otherTypes : method_getTypeEncoding(method);
+}
+// @available in the code below calls this function, because the app supports macOS 12.
+static BOOL macOS14;
+int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor, uint32_t patch) { return !macOS14 || major <= 14; }
+
 #define CGDisplayVendorNumber TestVendor
 #define CGDisplayModelNumber TestModel
 #define CGDisplaySerialNumber TestSerial
 #define CGDisplayIsBuiltin TestBuiltin
 #define NSClassFromString TestClass
+#define method_getTypeEncoding TestTypes
 #define CGVirtualDisplay TestNormalDisplay
 #define CGVirtualDisplayDescriptor TestNormalDescriptor
 #define CGVirtualDisplaySettings TestNormalSettings
@@ -259,6 +271,39 @@ int main(void) {
         missing = @"";
         check([VirtualDisplayManager notchMenuBarAvailable], @"all classes and methods are there, and the option is not");
 
+        // The methods with the types that macOS 27 has, and with one type changed.
+        const struct { NSString *method; const char *macOS27, *changed; } types[] = {
+            { @"initWithName:vendorID:productID:serialNumber:sizeInMillimeters:maximumSizeInPixels:chromaticities:error:",
+              "@104@0:8@16Q24Q32Q40{?=ff}48{?=II}56{?={?=ff}{?=ff}{?=ff}{?=ff}}64^@96",
+              "@112@0:8@16Q24Q32Q40{CGSize=dd}48{?=II}64{?={?=ff}{?=ff}{?=ff}{?=ff}}72^@104" },
+            { @"setSubtype:", "v24@0:8Q16", "v24@0:8@16" },
+            { @"initWithSizeInPixels:sizeInPoints:refreshRate:error:", "@44@0:8{?=II}16{?=II}24f32^@36", "@48@0:8{?=II}16{?=II}24d32^@40" },
+            { @"initWithNativeMode:preferredMode:optionalModes:rotations:error:", "@56@0:8@16@24@32Q40^@48", "@56@0:8@16@24@32@40^@48" },
+            { @"initWithConfiguration:error:", "@32@0:8@16^@24", "@40@0:8@16@24^@32" },
+            { @"applySettings:error:", OBJC_BOOL_IS_BOOL ? "B32@0:8@16^@24" : "c32@0:8@16^@24", "v32@0:8@16^@24" },
+            { @"displayID", "I16@0:8", "@16@0:8" },
+            { @"destroy", "v16@0:8", "v24@0:8@?16" },
+        };
+        for (int i = 0; i < 8; i++) {
+            retyped = types[i].method;
+            otherTypes = types[i].macOS27;
+            check(!VDMNotchMissingPart(), [NSString stringWithFormat:@"types of macOS 27: %@", VDMNotchMissingPart()]);
+            otherTypes = types[i].changed;
+            CGDirectDisplayID displayID = create(YES, @"G9-57-5120", 10240, 2880, 140);
+            check(displayID == 42 && [made isEqual:normal] && [manager.notchFailure containsString:retyped] &&
+                  ![VirtualDisplayManager notchMenuBarAvailable],
+                  [NSString stringWithFormat:@"%@ with %s: display %u, reason %@, %@", retyped, otherTypes, displayID, manager.notchFailure, made]);
+        }
+        retyped = @"setSubtype:";
+        otherTypes = "v24@0:8q16";
+        check([VirtualDisplayManager notchMenuBarAvailable], @"a signed number in place of an unsigned one: the option is not there");
+        retyped = nil;
+
+        macOS14 = YES;
+        check(create(YES, @"G9-57-5120", 10240, 2880, 140) == 42 && [made isEqual:normal] && lookups == 0 &&
+              ![VirtualDisplayManager notchMenuBarAvailable], [NSString stringWithFormat:@"macOS 14: %@, %d class lookups", made, lookups]);
+        macOS14 = NO;
+
         // SkyLight marks a display as HiDPI above 160 pixels per inch.
         const struct { NSString *name; unsigned width, height, ppi; } presets[] = {
 #include "presets.inc"
@@ -279,7 +324,7 @@ int main(void) {
     return failures ? 1 : 0;
 }
 OBJC
-clang -fno-objc-arc -fobjc-arc-exceptions -Wno-objc-method-access -I Sources -I "$tmp" "$tmp/manager.m" \
+clang -mmacosx-version-min=12.0 -fno-objc-arc -fobjc-arc-exceptions -Wno-objc-method-access -I Sources -I "$tmp" "$tmp/manager.m" \
     -framework AppKit -framework CoreGraphics -framework IOKit -o "$tmp/manager"
 "$tmp/manager"
 
