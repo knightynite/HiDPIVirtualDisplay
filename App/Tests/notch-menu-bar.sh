@@ -350,8 +350,13 @@ func TestDisplayCopyAllDisplayModes(_ id: UInt32, _ options: CFDictionary) -> An
     }
 }
 func TestBeginDisplayConfiguration(_ config: inout CGDisplayConfigRef?) -> CGError { .success }
-func TestConfigureDisplayWithDisplayMode(_ config: CGDisplayConfigRef?, _ id: UInt32, _ mode: TestDisplayMode, _ options: CFDictionary?) { currentMode = mode }
-func TestCompleteDisplayConfiguration(_ config: CGDisplayConfigRef?, _ option: CGConfigureOption) -> CGError { .success }
+var newMode: TestDisplayMode?, captured = false      // captured: another app holds a display, and macOS refuses the change
+func TestConfigureDisplayWithDisplayMode(_ config: CGDisplayConfigRef?, _ id: UInt32, _ mode: TestDisplayMode, _ options: CFDictionary?) { newMode = mode }
+func TestCompleteDisplayConfiguration(_ config: CGDisplayConfigRef?, _ option: CGConfigureOption) -> CGError {
+    if captured { return .cannotComplete }
+    currentMode = newMode
+    return .success
+}
 struct NSScreen {
     static var screens: [NSScreen] = []
     let deviceDescription: [NSDeviceDescriptionKey: Any], safeAreaInsets: NSEdgeInsets
@@ -367,7 +372,8 @@ struct UserDefaults {
 }
 struct DispatchQueue {
     static let main = Self()
-    func asyncAfter(deadline: DispatchTime, execute: () -> Void) { execute() }
+    static var waits = false, pending: [() -> Void] = []
+    func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) { if Self.waits { Self.pending.append(execute) } else { execute() } }
 }
 final class StatusWindowController {
     static let shared = StatusWindowController()
@@ -391,8 +397,9 @@ final class Setup: NSObject {
     func rebuildMenu() {}
     var virtualDisplayConfig: PresetConfig?, unreadableModeID: UInt32 = 0
     var virtualModeFixTimes: [Date] = [], virtualModeRecheckPending = false
+    func anotherAppHoldsADisplay() -> Bool { captured }
 SWIFT
-sed -En '/^    (@objc )?func (notchMenuBarWanted|notchMenuBarItems|toggleNotchMenuBar|logNotchDisplay|ensureVirtualDisplayMode)\(/,/^    }/ {
+sed -En '/^    (@objc )?func (notchMenuBarWanted|notchMenuBarItems|toggleNotchMenuBar|logNotchDisplay|ensureVirtualDisplayMode|lookAtVirtualModeAgain)\(/,/^    }/ {
     s/CG(DisplayCopy|BeginDisplay|ConfigureDisplay|CompleteDisplay)/Test\1/g; s/\[CGDisplayMode\]/[TestDisplayMode]/
     s/^    func ensure/    @discardableResult&/; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
@@ -479,6 +486,22 @@ check(fix.contains("was at 800x600 on 1600x1200 pixels, set to 5120x1440: ok") &
 currentMode = TestDisplayMode(width: 5120, height: 1440, pixelWidth: 10240, pixelHeight: 2880)
 let right = lines { app.ensureVirtualDisplayMode(); app.logNotchDisplay() }
 check(right.contains("yes, mode 5120x1440 on 10240x2880 pixels, space") && logged.count == 1, "the mode of the preset: the log says '\(right)'")
+
+// 5. Another app sets a small mode while an app in full screen holds a display. macOS refuses the
+// correction then. The app looks again, without an attempt as long as that app runs.
+app.virtualModeFixTimes = []
+currentMode = TestDisplayMode(width: 800, height: 600, pixelWidth: 1600, pixelHeight: 1200)
+(DispatchQueue.waits, captured) = (true, true)
+let refused = lines { app.ensureVirtualDisplayMode() }
+check(refused.contains("set to 5120x1440: failed (1004)") && DispatchQueue.pending.count == 1, "refused: the log says '\(refused)', \(DispatchQueue.pending.count) looks wait")
+for look in 1...3 {
+    let text = lines { if !DispatchQueue.pending.isEmpty { DispatchQueue.pending.removeFirst()() } }
+    check(text.isEmpty && DispatchQueue.pending.count == 1 && currentMode?.width == 800, "refused, look \(look): the log says '\(text)', \(DispatchQueue.pending.count) looks wait")
+}
+captured = false
+app.virtualModeFixTimes = []   // the first attempt was more than a minute ago
+let after = lines { if !DispatchQueue.pending.isEmpty { DispatchQueue.pending.removeFirst()() } }
+check(after.contains("set to 5120x1440: ok") && currentMode?.width == 5120 && DispatchQueue.pending.isEmpty, "after that app: the log says '\(after)', the mode is \(currentMode!)")
 
 print("\(failures) failures in \(checks) checks of the rule, the option and the mode in the app")
 exit(failures == 0 ? 0 : 1)

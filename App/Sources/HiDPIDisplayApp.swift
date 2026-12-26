@@ -1429,14 +1429,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         virtualModeFixTimes.removeAll { now.timeIntervalSince($0) > 60 }
         let tooMany = virtualModeFixTimes.count >= 5
         if let last = virtualModeFixTimes.last, tooMany || now.timeIntervalSince(last) < 2 {
-            if !virtualModeRecheckPending {
-                virtualModeRecheckPending = true
-                if tooMany { debugLog("Virtual display \(currentVirtualID) is at \(was) again, looking again in 60 s") }
-                DispatchQueue.main.asyncAfter(deadline: .now() + (tooMany ? 60 : 2.5)) { [weak self] in
-                    self?.virtualModeRecheckPending = false
-                    self?.ensureVirtualDisplayMode()
-                }
+            if tooMany && !virtualModeRecheckPending {
+                debugLog("Virtual display \(currentVirtualID) is at \(was) again, looking again in 60 s")
             }
+            lookAtVirtualModeAgain(after: tooMany ? 60 : 2.5)
             return false
         }
         virtualModeFixTimes.append(now)
@@ -1452,7 +1448,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CGConfigureDisplayWithDisplayMode(configRef, currentVirtualID, mode, nil)
         let result = CGCompleteDisplayConfiguration(configRef, .forSession)
         debugLog("Virtual display \(currentVirtualID) was at \(was), set to \(width)x\(height): \(result == .success ? "ok" : "failed (\(result.rawValue))")")
+        // macOS refuses this while another app has captured a display. The end of that
+        // app is not always a display change.
+        if result != .success { lookAtVirtualModeAgain(after: 30) }
         return result == .success
+    }
+
+    /// One look waits at a time. While another app has captured a display, it only waits on.
+    func lookAtVirtualModeAgain(after seconds: Double) {
+        if virtualModeRecheckPending { return }
+        virtualModeRecheckPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self = self else { return }
+            self.virtualModeRecheckPending = false
+            if self.anotherAppHoldsADisplay() { self.lookAtVirtualModeAgain(after: 30) } else { self.ensureVirtualDisplayMode() }
+        }
     }
 
     /// On an Adaptive Sync panel, re-assert the fixed native mode AFTER the
