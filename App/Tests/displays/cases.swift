@@ -1,0 +1,295 @@
+// The cases. Each one starts with a preset that the user applied, and with displays
+// that the user arranged. Times are in seconds.
+let G9 = Display(id: 1, name: "G9", vendor: 0x4C2D, model: 0x7476, serial: 777, width: 3840, height: 1080,
+                 native: CGSize(width: 7680, height: 2160), rate: 120, widthInMM: 1400)
+let DELL = Display(id: 2, name: "Dell", vendor: 0x10AC, model: 0x4000, serial: 555)
+let LG = Display(id: 3, name: "LG", vendor: 0x1E6D, model: 0x5000, serial: 556, width: 1920, height: 1080)
+let LAPTOP = Display(id: 9, name: "laptop", vendor: 0x0610, model: 0xA05F, serial: 99, width: 1728, height: 1117, widthInMM: 340, builtIn: true)
+let preset = "g9-57-5120x1440", otherPreset = "g9-57-4389x1234", dellPreset = "4k-2560x1440"
+typealias Places = [String: (Int, Int)]
+
+var macOSBehaviour: () -> Void = {}
+var only: String?, failures = 0, checks = 0, title = ""
+func fail(_ what: String) { failures += 1; print("FAIL \(title): \(what)") }
+func expect(_ ok: Bool, _ what: @autoclosure () -> String) { checks += 1; if !ok { fail(what()) } }
+func text(_ places: Places) -> String { places.keys.sorted().map { "\($0) \(places[$0]!)" }.joined(separator: ", ") }
+
+/// The G9 has the mirror, every other display is where the user put it, and so is the main display.
+func expectSetup(_ when: String, _ places: Places = [:], main: String? = nil, mirror: [String] = ["G9"]) {
+    expect(World.mirrored == mirror && World.app?.isActive == true, "\(when): the mirror is on \(World.mirrored), the preset is \(World.app?.isActive == true ? "on" : "off")")
+    for (name, place) in places.sorted(by: { $0.key < $1.key }) where World.named(name) != nil {
+        let now = World.place(name)
+        expect(now != nil && now! == place, "\(when): \(name) is at \(now.map { "\($0)" } ?? "no place"), the user had it at \(place)")
+    }
+    if let main = main { expect(World.main == (main == "G9" ? "virtual" : main), "\(when): the main display is \(World.main), the user had \(main)") }
+}
+func expectIdle(_ when: String) {
+    expect(World.mirrored.isEmpty && World.app?.isActive == false, "\(when): the mirror is on \(World.mirrored), the preset is \(World.app?.isActive == true ? "on" : "off")")
+    expect(!World.displays.contains { $0.vendor == 0x1234 }, "\(when): a virtual display is there that no monitor shows")
+}
+/// Seconds from `start` until the G9 got its mirror.
+func expectMirror(after start: Double, within limit: Double) {
+    let first = World.mirrorCalls.first { $0.time >= start && $0.name == "G9" }
+    expect(first != nil && first!.time - start <= limit, "the mirror came after \(first.map { String(format: "%.1f s", $0.time - start) } ?? "never"), the limit is \(limit) s")
+}
+func scenario(_ name: String, wrongMonitorAllowed: Bool = false, _ body: () -> Void) {
+    if let only = only, !name.hasPrefix(only) { return }
+    title = name
+    if showLog { print("=== \(name)") }
+    World.reset()
+    macOSBehaviour()
+    UserDefaults.standard.values = [:]
+    App.cleanupMarker = false
+    body()
+    if !wrongMonitorAllowed {
+        let wrong = World.mirrorCalls.filter { $0.name != "G9" }
+        expect(wrong.isEmpty, "the app put the mirror on \(Set(wrong.map { $0.name }).sorted())")
+    }
+    expect(World.placementsDuringOtherApp == 0, "the app placed displays \(World.placementsDuringOtherApp) times while another app held the monitor")
+    expect(World.placementsAsleep == 0, "the app placed displays \(World.placementsAsleep) times while the screens were asleep")
+    expect(World.overlaps.isEmpty, "the app put displays on top of each other: \(World.overlaps.first ?? "")")
+}
+func start(_ displays: [Display], _ places: Places = [:], main: String = "G9", keepMain: Bool = false, bound: Display? = G9, launch: Bool = true) {
+    let settings = UserDefaults.standard
+    settings.set(preset, forKey: "lastActivePreset")
+    settings.set(true, forKey: "wasRunningWhenCrashed")
+    settings.set(true, forKey: "autoRestoreOnCrash")
+    settings.set(true, forKey: "autoApplyOnConnect")
+    settings.set(keepMain, forKey: "keepExternalAsMainDisplay")
+    if let monitor = bound {
+        settings.set(Int(monitor.vendor), forKey: "boundMonitorVendor")
+        settings.set(Int(monitor.model), forKey: "boundMonitorModel")
+        settings.set(Int(monitor.serial), forKey: "boundMonitorSerial")
+    }
+    World.displays = displays
+    World.macOSLayout()
+    guard launch else { return }
+    World.startApp()
+    Clock.run(40)
+    if !places.isEmpty { World.arrange(places, main: main); Clock.run(20) }
+}
+func after(_ seconds: Double) { Clock.run(seconds) }
+func quietly(_ body: () -> Void) { let n = World.notifications; World.notifications = []; body(); World.notifications = n }
+func choose(_ name: String) { World.app!.applyPreset(NSMenuItem(representedObject: name)) }
+func screensSleep() { note("macOS", "the screens sleep"); World.app?.screensAsleep = true }
+func screensWake() { note("macOS", "the screens wake"); wakeScreens() }
+func macWakes() { note("macOS", "the Mac wakes"); World.app?.handleWakeFromSleep(); wakeScreens() }
+func moved(_ d: Display, id: UInt32? = nil, model: UInt32? = nil, serial: UInt32? = nil) -> Display {
+    Display(id: id ?? d.id, name: d.name, vendor: d.vendor, model: model ?? d.model, serial: serial ?? d.serial, width: d.width, height: d.height,
+            native: d.native, rate: d.rate, widthInMM: d.widthInMM, builtIn: d.builtIn, deepMirror: d.deepMirror)
+}
+let below: Places = ["laptop": (600, 1440)], left: Places = ["laptop": (600, 1440), "Dell": (-2560, 300)]
+
+func monitorCases() {
+    // The G9 is the only external monitor.
+    scenario("one monitor: away 60 s") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); expectIdle("away"); let t = Clock.now
+        World.plug(G9); after(60); expectSetup("back", below); expectMirror(after: t, within: 12) }
+    scenario("one monitor: away 60 s, back while the app starts") { start([LAPTOP, G9]); World.unplug("G9"); after(13.5)
+        quietly { World.plug(G9) }; let t = Clock.now; after(60); expectSetup("back"); expectMirror(after: t, within: 20) }
+    scenario("one monitor: the app starts first") { start([LAPTOP], launch: false); World.startApp(); after(20); let t = Clock.now
+        World.plug(G9); after(60); expectSetup("connected"); expectMirror(after: t, within: 12) }
+    scenario("one monitor: 6 s after the wake") { start([LAPTOP, G9], below); screensSleep(); World.unplug("G9"); after(600); macWakes(); after(6)
+        World.plug(G9); after(60); expectSetup("awake", below) }
+    scenario("one monitor: away 6 s in the wait before the mirror") { start([LAPTOP, G9], launch: false); World.startApp(); after(4.5)
+        World.unplug("G9"); after(6); World.plug(G9); after(90); expectSetup("back") }
+    scenario("one monitor: the Mac wakes without it") { start([LAPTOP, G9], below); screensSleep(); after(5); quietly { World.unplug("G9") }; after(1); macWakes(); after(600)
+        expectIdle("awake"); World.plug(G9); after(60); expectSetup("back", below) }
+    for away in [1.0, 3, 5, 8, 11, 15, 30] { for later in stride(from: 0.5, through: 8, by: 0.5) {
+        scenario("one monitor: back after 60 s, and \(later) s later away again for \(away) s") { start([LAPTOP, G9], below); World.unplug("G9"); after(60)
+            World.plug(G9); after(later); World.unplug("G9"); after(away); World.plug(G9); after(120); expectSetup("back", below) }
+    } }
+    scenario("one monitor: the mirror fails once after a dropout") { start([LAPTOP, G9], below, main: "laptop"); World.unplug("G9"); after(3); World.mirrorFailures = 1
+        World.plug(G9); after(60); expectSetup("back", below, main: "laptop") }
+    for how in ["the G9 away 3 s", "without a dropout"] { scenario("one monitor: the mirror ends and never works again, \(how)") { start([LAPTOP, G9], below); World.mirrorFails = ["G9"]
+        if how == "without a dropout" { World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends") } else { World.unplug("G9"); after(3); World.plug(G9) }
+        after(3600); expect(World.mirrorAttempts <= 7, "\(World.mirrorAttempts) attempts"); expect(World.mirrored.isEmpty && World.app?.isActive == false, "the preset is still on") } }
+    scenario("one monitor: the mirror ends by itself") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); after(20)
+        expectSetup("later", below); expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    scenario("one monitor: the mirror never works") { start([LAPTOP, G9], launch: false); World.mirrorFails = ["G9"]; World.startApp(); after(900)
+        expect(World.nextVirtualID <= 103, "\(World.nextVirtualID - 100) setups"); expectIdle("later") }
+    scenario("one monitor: Auto-Apply on Reconnect is off") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
+        World.unplug("G9"); after(60); World.plug(G9); after(90); expectIdle("back") }
+    scenario("one monitor: the user switched HiDPI off") { start([LAPTOP, G9]); World.app!.disableHiDPIAction(); after(60); expectIdle("off")
+        World.unplug("G9"); after(60); World.plug(G9); after(90); expectIdle("back") }
+    scenario("one monitor: another preset") { start([LAPTOP, G9], below); let t = Clock.now; choose(otherPreset); after(60); expectSetup("on"); expectMirror(after: t, within: 25)
+        expect(World.named("virtual")?.width == 4389, "the size is \(World.named("virtual")?.width ?? 0)"); choose(preset); after(60); expectSetup("and back", below) }
+    scenario("one monitor: another preset, Auto-Restore After Crash is off") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoRestoreOnCrash")
+        choose(otherPreset); after(60); expectSetup("on"); note("macOS", "a crash"); World.endApp(); World.startApp(); after(60); expectIdle("after a crash") }
+    scenario("one monitor: a preset by hand, the waiting flag of an old disconnect is still set") { start([LAPTOP, G9]); World.app!.wasDisconnected = true
+        UserDefaults.standard.set(true, forKey: "wasDisconnected"); choose(otherPreset); after(60); expectSetup("on"); expect(World.starts == 2, "\(World.starts) starts") }
+    scenario("one monitor: Auto-Apply is off, a preset by hand after a disconnect, then a crash") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect"); World.unplug("G9"); after(30)
+        quietly { World.plug(G9) }; World.app!.wasDisconnected = true; choose(preset); after(60); expectSetup("by hand"); note("macOS", "a crash"); World.endApp(); World.startApp(); after(60); expectSetup("after a crash") }
+    scenario("one monitor: Auto-Apply is off, a preset by hand with a left-over virtual display") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect"); World.app!.isActive = false; World.app!.currentVirtualID = 0
+        World.app!.wasDisconnected = true; UserDefaults.standard.set(true, forKey: "wasDisconnected"); choose(otherPreset); after(60); expectSetup("on"); expect(World.starts == 2, "\(World.starts) starts") }
+
+    // A second external monitor.
+    for gap in [3.0, 20] { scenario("two monitors: both away 60 s, the Dell first, the G9 \(gap) s later") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(60)
+        World.plug(DELL); after(gap); World.plug(G9); after(60); expectSetup("back", left) } }
+    scenario("two monitors: both away 60 s, the G9 first") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(60)
+        World.plug(G9); after(3); World.plug(DELL); after(60); expectSetup("back", left) }
+    scenario("two monitors: both away 60 s, back at once") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(60)
+        quietly { World.plug(DELL) }; World.plug(G9); after(60); expectSetup("back", left) }
+    scenario("two monitors: the Dell back after 3 s, the G9 after 8 s") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(3)
+        World.plug(DELL); after(5); World.plug(G9); after(60); expectSetup("back", left) }
+    for late in [2.0, 6, 20] { scenario("two monitors: a wake, the Dell after 1 s, the G9 after \(late) s") { start([LAPTOP, DELL, G9], left); screensSleep(); World.unplug("G9", "Dell"); after(600)
+        macWakes(); after(1); World.plug(DELL); after(late - 1); World.plug(G9); after(90); expectSetup("awake", left) } }
+    scenario("two monitors: the app waits, a wake, the Dell first") { start([LAPTOP, G9]); World.unplug("G9"); after(60); screensSleep(); after(600)
+        macWakes(); after(1); World.plug(DELL); after(19); World.plug(G9); after(60); expectSetup("back") }
+    scenario("two monitors: the screens sleep, the Dell back first") { start([LAPTOP, DELL, G9], left); screensSleep(); World.unplug("G9", "Dell"); after(600); screensWake()
+        after(1); World.plug(DELL); after(5); World.plug(G9); after(60); expectSetup("awake", left) }
+    for late in [5.0, 60] { scenario("two monitors: the app starts with the Dell, the G9 comes after \(late) s") { start([LAPTOP, DELL], launch: false); World.startApp(); after(late)
+        World.plug(G9); after(60); expectSetup("connected") } }
+    scenario("two monitors: the app starts with both") { start([LAPTOP, DELL, G9]); expectSetup("start") }
+    scenario("two monitors: no monitor is saved, only the Dell is there", wrongMonitorAllowed: true) { start([LAPTOP, DELL], bound: nil); expectSetup("start", mirror: ["Dell"]) }
+    scenario("two monitors: the G9 away 3 s") { start([LAPTOP, DELL, G9], left); let t = Clock.now; World.unplug("G9"); after(3); World.plug(G9); after(60); expectSetup("back", left); expectMirror(after: t, within: 8)
+        expect(World.starts == 1, "the app restarted") }
+    for first in [true, false] { scenario("two monitors: the G9 off for 8 h\(first ? ", no laptop display, the Dell is first in the list" : "")") { start(first ? [DELL, G9] : [LAPTOP, DELL, G9], left); World.unplug("G9"); after(8 * 3600)
+        expectIdle("night"); World.plug(G9); after(60); expectSetup("morning", left) } }
+    scenario("two monitors: five nights") { start([LAPTOP, DELL, G9], left); for _ in 0..<5 { World.unplug("G9"); after(8 * 3600); World.plug(G9); after(3600) }
+        expectSetup("later", left); expect(World.starts <= 6, "\(World.starts) starts") }
+    scenario("two monitors: the G9 away 6 s in the wait before the mirror") { start([LAPTOP, DELL, G9], launch: false); World.startApp(); after(4.5); World.unplug("G9"); after(6); World.plug(G9); after(90); expectSetup("back") }
+    scenario("two monitors: the G9 back, and 2.5 s later away for 10 s") { start([LAPTOP, DELL, G9], left); World.unplug("G9", "Dell"); after(60); quietly { World.plug(DELL) }; World.plug(G9); after(2.5)
+        World.unplug("G9"); after(10); World.plug(G9); after(90); expectSetup("back", left) }
+    scenario("two monitors: the Dell away 60 s") { start([LAPTOP, DELL, G9], left); let id = World.app!.currentVirtualID; World.unplug("Dell"); after(60); World.plug(DELL); after(60); expectSetup("back", left)
+        expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    scenario("two monitors: the G9 leaves the display list in the mirror") { var g9 = G9; g9.deepMirror = true; start([LAPTOP, DELL, g9], left); expectSetup("start", left); after(600); expectSetup("later", left)
+        World.app!.relaunchApp(); after(60); expectSetup("after a restart", left); expect(World.starts == 2, "\(World.starts) starts") }
+
+    // A laptop at two desks.
+    scenario("two desks: an hour at the Dell, back to the G9") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); World.plug(DELL); after(3600); expectIdle("at the Dell")
+        World.unplug("Dell"); after(60); World.plug(G9); after(60); expectSetup("back", below) }
+    scenario("two desks: the same, asleep on the way") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); World.plug(DELL); after(3600); World.unplug("Dell"); after(60); screensSleep(); after(600)
+        macWakes(); after(1); World.plug(G9); after(90); expectSetup("back", below) }
+    scenario("two desks: the Dell 5 s after the G9 went away") { start([LAPTOP, G9], below); World.unplug("G9"); after(5); World.plug(DELL); after(600); expectIdle("at the Dell") }
+    for same in [false, true] { scenario("two desks: asleep at the G9, awake at the Dell\(same ? ", which has the display ID of the G9" : "")") { start([LAPTOP, G9], below); screensSleep(); after(5)
+        let dell = same ? moved(DELL, id: 1) : DELL
+        quietly { World.unplug("G9"); World.plug(dell) }; World.notify("the displays at the wake"); macWakes(); after(600); expectIdle("at the Dell")
+        World.unplug("Dell"); after(60); World.plug(G9); after(60); expectSetup("back", below) } }
+    scenario("two desks: a preset by hand for the Dell", wrongMonitorAllowed: true) { start([LAPTOP, G9]); World.unplug("G9"); after(60); World.plug(DELL); after(30); choose(dellPreset); after(60)
+        expectSetup("by hand", mirror: ["Dell"]); choose("4k-1920x1080"); after(60); expectSetup("another preset", mirror: ["Dell"])
+        World.unplug("Dell"); after(60); World.plug(DELL); after(60); expectSetup("away and back", mirror: ["Dell"]); World.plug(G9); after(60); expectSetup("the G9 comes too", mirror: ["Dell"]) }
+    scenario("two desks: HiDPI switched off at the Dell") { start([LAPTOP, G9]); World.unplug("G9"); after(60); World.plug(DELL); after(30); World.app!.disableHiDPISync(); after(30); World.unplug("Dell"); after(30)
+        World.plug(G9); after(90); expectIdle("back") }
+    scenario("only the laptop display for 10 minutes, with a wake") { start([LAPTOP]); macWakes(); after(600); expectIdle("later"); expect(World.starts == 1, "\(World.starts) starts") }
+
+    // Which display is the saved monitor.
+    let hdmi = moved(G9, id: 5, model: 0x73D0), noSerial = moved(G9, id: 6, model: 0x73D0, serial: 0), twin = moved(G9, id: 7, serial: 778)
+    for (name, d) in [("another product ID and the same serial number", hdmi), ("another product ID and no serial number", noSerial)] {
+        scenario("identity: back after 60 s with \(name)") { start([LAPTOP, G9], below); World.unplug("G9"); after(60); World.plug(d); after(60); expectSetup("back", below) }
+        scenario("identity: back after 3 s with \(name)") { start([LAPTOP, G9], below); World.unplug("G9"); after(3); World.plug(d); after(60); expectSetup("back", below) } }
+    for back in [true, false] { scenario("identity: a new display ID after 3 s, macOS puts the mirror back: \(back)") { start([LAPTOP, G9], below, main: "laptop"); World.unplug("G9"); after(3)
+        World.plug(moved(G9, id: 8), mirrorBack: back); after(60); expectSetup("back", below, main: "laptop")
+        World.arrange(["laptop": (0, -1117)], main: "laptop"); after(20); macWakes(); after(30); expectSetup("moved by the user, then a wake", ["laptop": (0, -1117)], main: "laptop") } }
+    for flip in [false, true] { scenario("identity: the G9 on two cables, the list \(flip ? "changes its order" : "keeps its order")") { var second = hdmi; second.name = "G9 on HDMI"; start([LAPTOP, second, G9])
+        expectSetup("start"); if flip { World.displays.reverse() }; World.notify("a change"); after(40); expectSetup("later"); expect(World.mirrorCalls.count == 1, "\(World.mirrorCalls.count) mirrors") } }
+    scenario("identity: the G9 on two cables with one product ID, the list changes its order") { var second = moved(G9, id: 5); second.name = "G9 on HDMI"; start([LAPTOP, G9, second]); expectSetup("start")
+        World.displays.reverse(); World.notify("a change"); after(40); expectSetup("later"); expect(World.mirrorCalls.count == 1, "\(World.mirrorCalls.count) mirrors") }
+    scenario("identity: a new display ID in one step, macOS puts the mirror back") { start([LAPTOP, G9], below, main: "laptop"); quietly { World.unplug("G9") }; World.plug(moved(G9, id: 8), mirrorBack: true); after(20)
+        expectSetup("back", below, main: "laptop") }
+    var other = twin; other.name = "the other G9"
+    let beside: Places = ["laptop": (600, 1440), "the other G9": (5120, 0)]
+    for away in [3.0, 60.0, 28800.0] { scenario("identity: two monitors of one model, one of them away \(away) s") { start([LAPTOP, other, G9], beside); expectSetup("start", beside); World.unplug("G9"); after(away)
+        if away > 3 { expectIdle("away") }; World.plug(G9); after(60); expectSetup("back", beside) } }
+    scenario("identity: two monitors of one model leave a dock, the other one is back first") { start([LAPTOP, other, G9], beside); World.unplug("G9", "the other G9"); after(60); World.plug(other); after(5); World.plug(G9); after(60); expectSetup("back", beside) }
+    scenario("identity: a new monitor of the same model in place of the old one", wrongMonitorAllowed: true) { start([LAPTOP, G9]); World.unplug("G9"); after(60); World.plug(other); after(60); expectSetup("new", mirror: ["the other G9"]) }
+}
+
+func arrangementCases() {
+    // One display next to the G9. Four settings: who is the main display, and "Keep External as Main Display".
+    for (main, keep) in [("laptop", false), ("G9", false), ("G9", true)] {
+        let with = "main display \(main)\(keep ? ", kept by the setting" : "")"
+        scenario("places, \(with): restart of the app") { start([LAPTOP, G9], below, main: main, keepMain: keep); expectSetup("before", below, main: main); World.app!.relaunchApp(); after(60); expectSetup("after", below, main: main) }
+        scenario("places, \(with): a wake where macOS moved everything") { start([LAPTOP, G9], below, main: main, keepMain: keep); World.macOSLayout(); World.notify("macOS moved the displays"); macWakes(); after(30); expectSetup("awake", below, main: main) }
+        scenario("places, \(with): Quit, then the user starts the app and picks the preset") { start([LAPTOP, G9], below, main: main, keepMain: keep); World.app!.quitApp(); after(10); expectNoApp(); World.startApp(); after(30)
+            expectIdle("started"); choose(preset); after(60); expectSetup("preset on", below, main: main) }
+        for away in [1.0, 3, 6, 35] { for back in [false, true] { scenario("places, \(with): the G9 away \(away) s\(back ? ", macOS puts the mirror back" : "")") { start([LAPTOP, G9], below, main: main, keepMain: keep); World.unplug("G9"); after(away)
+            World.plug(G9, mirrorBack: back); after(60); expectSetup("back", below, main: main); World.app!.relaunchApp(); after(60); expectSetup("after a restart", below, main: main) } } }
+    }
+    scenario("places: the user moves the display, then a restart") { start([LAPTOP, G9], below); World.arrange(["laptop": (0, -1117)], main: "laptop"); after(10); World.app!.relaunchApp(); after(60)
+        expectSetup("after", ["laptop": (0, -1117)], main: "laptop") }
+    for late in [1.0, 3] { scenario("places: the user moves the display \(late) s after a wake finished") { start([LAPTOP, G9], below); macWakes(); after(5 + late); World.arrange(["laptop": (0, -1117)], main: "laptop"); after(20)
+        macWakes(); after(30); expectSetup("after one more wake", ["laptop": (0, -1117)], main: "laptop") } }
+    scenario("places: the setting for the main display is switched off, and the user picks the laptop") { start([LAPTOP, G9], below, main: "G9", keepMain: true); UserDefaults.standard.set(false, forKey: "keepExternalAsMainDisplay")
+        World.arrange([:], main: "laptop"); after(10); macWakes(); after(30); expectSetup("awake", below, main: "laptop") }
+    scenario("places: the screens sleep, the displays leave one after the other") { start([LAPTOP, DELL, G9], ["laptop": (600, 1440), "Dell": (-2560, 300)], main: "laptop")
+        World.unplug("Dell"); after(20); World.arrange(["laptop": (0, -1117)], main: "laptop"); after(20)            // the user has a layout for two displays, too
+        World.plug(DELL); after(20); expectSetup("the Dell is back", ["laptop": (600, 1440), "Dell": (-2560, 300)], main: "laptop")
+        screensSleep(); World.unplug("Dell"); after(3); World.unplug("G9"); after(600); screensWake(); after(1); World.plug(G9); after(4); World.plug(DELL); after(40)
+        expectSetup("awake", ["laptop": (600, 1440), "Dell": (-2560, 300)], main: "laptop"); World.unplug("Dell"); after(20); expectSetup("without the Dell", ["laptop": (0, -1117)], main: "laptop") }
+
+    scenario("places: the screens sleep, and a set of displays shows up that the app does not know") { start([LAPTOP, DELL, G9], ["laptop": (600, 1440), "Dell": (-2560, 300)], main: "laptop"); let known = knownSets()
+        screensSleep(); World.unplug("Dell"); after(30); expect(knownSets() == known, "the app saved the layout of the sleep"); World.plug(DELL); after(3); screensWake(); after(40)
+        expectSetup("awake", ["laptop": (600, 1440), "Dell": (-2560, 300)], main: "laptop") }
+    scenario("places: the screens sleep while a restore waits, and nothing follows the wake") { start([LAPTOP, G9], below, main: "laptop"); World.unplug("G9"); after(3); World.plug(G9, mirrorBack: true); after(1.5); screensSleep(); after(600)
+        quietly { screensWake(); after(10) }; expectSetup("awake", below, main: "laptop") }
+    scenario("places: the setting for the main display counts, not the saved one") { start([LAPTOP, G9], below, main: "laptop"); UserDefaults.standard.set(true, forKey: "keepExternalAsMainDisplay"); World.app!.relaunchApp(); after(60)
+        expectSetup("after a restart", below, main: "G9") }
+    scenario("places: the user never moved a display, and macOS picks another place after a dropout") { start([LAPTOP, G9]); let first = World.place("laptop")!
+        World.macOSLayout = { World.defaultLayout(); World.change("laptop") { $0.x = 0; $0.y = 1440 }; World.change("virtual") { $0.x = 0; $0.y = 0 }; World.change("G9") { $0.x = 0; $0.y = 0 } }
+        World.unplug("G9"); after(60); World.plug(G9); after(60); expectSetup("back", ["laptop": first]) }
+    scenario("places: many notifications give one restore") { start([LAPTOP, G9], below, main: "laptop"); World.unplug("G9"); after(3); World.placements = 0; quietly { World.plug(G9, mirrorBack: true) }
+        for _ in 0..<5 { World.notify("one more"); after(0.8) }; after(20); expectSetup("back", below, main: "laptop"); expect(World.placements == 1, "\(World.placements) placements") }
+    scenario("places: in the mirror, the monitor has a size of its own") { var g9 = G9; g9.sizeInMirror = (3840, 1080); start([LAPTOP, g9], below, main: "laptop"); World.app!.relaunchApp(); after(60); expectSetup("after a restart", below, main: "laptop")
+        World.arrange(["laptop": (0, -1117)], main: "laptop"); after(20); macWakes(); after(30); expectSetup("moved by the user, then a wake", ["laptop": (0, -1117)], main: "laptop") }
+
+    // Another app changes a mode.
+    for told in [true, false] { scenario("slide show: 10 minutes at 1920x1080\(told ? "" : ", no notification at the end")") { start([LAPTOP, G9], below, main: "laptop")
+        World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(600); expect(World.placements == 0 || World.placementsDuringOtherApp == 0, "placed")
+        World.change("G9") { $0.sizeOfOtherApp = nil }; if told { World.notify("the show ends") }; after(60); expectSetup("after the show", below, main: "laptop") } }
+    scenario("slide show: it starts 1 s after a display change") { start([LAPTOP, G9], below, main: "laptop"); World.notify("a change without an effect"); after(1); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }
+        World.macOSLayout(); World.notify("the show starts"); after(600); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
+    scenario("slide show: a wake while it runs") { start([LAPTOP, G9], below, main: "laptop"); World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(60)
+        macWakes(); after(60); World.change("G9") { $0.sizeOfOtherApp = nil }; World.notify("the show ends"); after(60); expectSetup("after the show", below, main: "laptop") }
+    scenario("small mode: another app sets the virtual display to 800x600") { start([LAPTOP, G9], below, main: "laptop"); World.change("virtual") { $0.width = 800; $0.height = 600 }; World.macOSLayout(); World.notify("800x600"); after(60)
+        expectSetup("corrected", below, main: "laptop"); macWakes(); after(30); expectSetup("after a wake", below, main: "laptop") }
+    scenario("small mode: it stays for a minute") { start([LAPTOP, G9], below, main: "laptop"); World.modeCorrectionWorks = false; World.change("virtual") { $0.width = 800; $0.height = 600 }; World.macOSLayout(); World.notify("800x600"); after(60)
+        World.modeCorrectionWorks = true; World.app!.ensureVirtualDisplayMode(); after(30); expectSetup("corrected", below, main: "laptop") }
+    scenario("small mode: the virtual display never gets the size of the preset, the user moves the display") { start([LAPTOP, G9], below, main: "laptop"); World.modeCorrectionWorks = false; World.change("virtual") { $0.width = 5000 }; World.notify("5000 points"); after(20)
+        World.arrange(["laptop": (100, 1440)], main: "laptop"); after(60); expectSetup("later", ["laptop": (100, 1440)], main: "laptop") }
+
+    // Two and three displays next to the G9.
+    let row: Places = ["laptop": (5120, 0), "Dell": (6848, 0)], desk: Places = ["laptop": (600, 1440), "Dell": (5120, 0)], three: Places = ["laptop": (600, 1440), "Dell": (-2560, 300), "LG": (5120, 200)]
+    for (name, places) in [("in a row", row), ("around the G9", desk)] { for main in ["laptop", "G9", "Dell"] {
+        scenario("lid, displays \(name), main display \(main): closed, a sleep, open at the wake") { start([LAPTOP, DELL, G9], places, main: main); expectSetup("before", places, main: main); World.unplug("laptop"); after(20)
+            screensSleep(); after(600); quietly { World.plug(LAPTOP) }; macWakes(); World.notify("the wake"); after(30); expectSetup("open", places, main: main) }
+        scenario("lid, displays \(name), main display \(main): closed and open while awake") { start([LAPTOP, DELL, G9], places, main: main); World.unplug("laptop"); after(20); expectSetup("closed"); World.plug(LAPTOP); after(20)
+            expectSetup("open", places, main: main); macWakes(); after(30); expectSetup("after a wake", places, main: main) }
+        scenario("lid, displays \(name), main display \(main): open 10 s after a start") { start([LAPTOP, DELL, G9], places, main: main); World.unplug("laptop"); after(20); World.app!.relaunchApp(); after(28); World.plug(LAPTOP); after(20)
+            expectSetup("open", places, main: main) }
+    } }
+    scenario("three displays: each one away and back") { start([LAPTOP, DELL, LG, G9], three, main: "laptop"); expectSetup("before", three, main: "laptop")
+        for d in [DELL, LG, LAPTOP] { World.unplug(d.name); after(20); World.plug(d); after(20); expectSetup("\(d.name) is back", three, main: "laptop") } }
+    scenario("three displays: a dock, all leave and come one after the other") { start([LAPTOP, DELL, LG, G9], three, main: "laptop"); for _ in 0..<2 { World.unplug("LG"); after(1); World.unplug("Dell"); after(1); World.unplug("G9"); after(60)
+        World.plug(DELL); after(2); World.plug(G9); after(3); World.plug(LG); after(60); expectSetup("back", three, main: "laptop") } }
+    scenario("three displays: a restart, the LG comes 25 s after the start") { start([LAPTOP, DELL, LG, G9], three, main: "laptop"); World.app!.relaunchApp(); after(1); World.unplug("LG"); after(30); World.plug(LG); after(20); expectSetup("complete", three, main: "laptop") }
+    scenario("a new display gets the place from macOS, and it stays") { start([DELL, G9], left); World.plug(LG); after(20); let macOS: Places = ["Dell": World.place("Dell")!, "LG": World.place("LG")!]
+        macWakes(); after(30); expectSetup("after a wake", macOS); World.unplug("LG"); after(20); expectSetup("without the new display", left) }
+    for serial in [UInt32(0), 0x01010101] { scenario("two displays of one model with the serial number \(serial)") { var a = DELL, b = moved(DELL, id: 4, serial: serial); a.serial = serial; a.name = "Dell A"; b.name = "Dell B"
+        World.macOSLayout = { World.change("virtual") { $0.x = 0; $0.y = 0 }; World.change("G9") { $0.x = 0; $0.y = 0 }; World.change("Dell A") { $0.x = -2560; $0.y = 0 }; World.change("Dell B") { $0.x = 5120; $0.y = 0 } }
+        start([a, b, G9]); World.placements = 0; macWakes(); after(30); World.app!.relaunchApp(); after(60); expectSetup("later", ["Dell A": (-2560, 0), "Dell B": (5120, 0)]); expect(World.placements == 0, "the app placed displays")
+        expect(knownSets().isEmpty, "saved: \(knownSets())") } }
+    scenario("a display with a larger resolution than at the save") { start([DELL, G9], left); var large = DELL; large.width = 3008; large.height = 1692; World.unplug("Dell"); after(20); World.plug(large); after(20); expectSetup("larger", mirror: ["G9"])
+        let macOS = World.place("Dell")!; macWakes(); after(30); expectSetup("after a wake", ["Dell": macOS]) }
+    scenario("the monitor in its own mode has the size of the preset") { var g9 = G9; g9.width = 5120; g9.height = 1440; start([LAPTOP, g9], below, main: "laptop"); World.app!.quitApp(); after(10); World.startApp(); after(30)
+        choose(preset); after(60); expectSetup("preset on", below, main: "laptop") }
+}
+func knownSets() -> [String] { (UserDefaults.standard.dictionary(forKey: "savedDisplayArrangements") ?? [:]).keys.sorted() }
+func expectNoApp() { expect(World.app == nil && World.mirrored.isEmpty, "the app is still there, or the mirror is") }
+
+@main struct Main { static func main() {
+    let arguments = CommandLine.arguments.dropFirst()
+    showLog = arguments.contains("-v")
+    only = arguments.first { !$0.hasPrefix("-") }
+    var patterns: [(String, [Double], Bool)] = [("one notification", [0.1], true), ("two notifications", [0.1, 1.1], true), ("late notifications", [0.8, 2.5], true)]
+    if arguments.contains("--keep-released") { patterns = [("virtual displays that end with the app only", [0.1], false)] }
+    for (name, delays, atOnce) in patterns {
+        if showLog && name == "two notifications" { break }
+        let before = failures
+        macOSBehaviour = { World.notifications = delays; World.virtualDisplaysEndAtOnce = atOnce }
+        monitorCases()
+        arrangementCases()
+        print("\(failures - before) failures with \(name)")
+    }
+    print("\(failures) failures in \(checks) display checks")
+    exit(failures == 0 ? 0 : 1)
+} }

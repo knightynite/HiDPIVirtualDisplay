@@ -22,7 +22,8 @@ struct UserDefaults {
     static var autoApply = true
     func bool(forKey: String) -> Bool { Self.autoApply }
     func string(forKey: String) -> String? { "g9-57-4800x1350" }
-    func integer(forKey: String) -> Int { 0 }
+    static var failures = 0
+    func integer(forKey: String) -> Int { Self.failures }
     func set(_ value: Any, forKey: String) {}
 }
 struct DispatchQueue {
@@ -84,20 +85,26 @@ final class Setup {
     func connectedMonitorMatchesSavedPreset() -> Bool { true }
     func hasOrphanedVirtualDisplay() -> Bool { false }
     var relaunchAllowed = false, relaunches = 0
-    func relaunchApp() { precondition(relaunchAllowed); relaunches += 1 }
+    func relaunchApp(planned: Bool = true) { precondition(relaunchAllowed); relaunches += 1 }
+    func stopWaitingForMonitor() { wasDisconnected = false }
     func saveCurrentPreset(_ name: String) {}
     func migratePresetName(_ name: String) -> String { name }
     func saveMonitorFingerprint(_ id: UInt32) {}
-    func scheduleAdaptiveSyncRepin(target: UInt32, rate: Double) {}
+    var repinned: Double?
+    func scheduleAdaptiveSyncRepin(target: UInt32, rate: Double) { repinned = rate }
     func reassertPreferencesAfterSetup() {}
     func verifyBackingScale(externalID: UInt32, config: PresetConfig) {}
     func rebuildMenu() {}
     func suppressArrangementSaving(for seconds: Double = 4.0) {}
     func saveCurrentDisplayArrangement(force: Bool = false) {}
     func scheduleSaveDisplayArrangement() {}
-    @discardableResult func restoreDisplayArrangement() -> Bool { false }
-    var arrangementRestorePending = false
-    func restoreArrangementWhenPanelModeIsOurs() { arrangementRestorePending = false }
+    var arrangementRestorePending = false, monitorWasAway = false, mirroredPanelHasVirtualSize = false
+    func scheduleArrangementRestore() {
+        arrangementRestorePending = true
+        DispatchQueue.main.asyncAfter(deadline: .now()) { self.arrangementRestorePending = false }
+    }
+    func virtualDisplayHasPresetSize() -> Bool { true }
+    func displaysChangedToKnownSet() -> Bool { false }
     // Panel modes, the virtual display mode check and the stream option.
     var virtualDisplayConfig: PresetConfig?
     var virtualModeFixTimes: [Date] = []
@@ -127,7 +134,7 @@ cat <<'SWIFT'
 var failures = 0, checks = 0
 for wake in [true, false] {
     for change in ["stable", "offline", "rate", "grid", "manual", "fractional", "unknown", "lost size", "superseded",
-                   "deep mirror", "stream", "stream fallback", "stream fallback rate"] {
+                   "deep mirror", "stream", "stream fallback", "stream fallback rate", "third failure"] {
         checks += 1
         DispatchQueue.pending = []
         mirrorSource = 0
@@ -135,6 +142,8 @@ for wake in [true, false] {
         manager.pinned = nil
         manager.destroyed = nil
         UserDefaults.autoApply = change != "manual"
+        UserDefaults.failures = change == "third failure" ? 2 : 0
+        let retries = UserDefaults.autoApply && change != "third failure"
         let app = Setup()
         if change == "unknown" { app.size = nil }
         app.stream = change.hasPrefix("stream")
@@ -151,7 +160,7 @@ for wake in [true, false] {
         case "fractional": app.rate = 119.88
         case "lost size": app.size = nil
         case "offline": app.online = false
-        case "rate", "manual": app.rate = 60
+        case "rate", "manual", "third failure": app.rate = 60
         case "grid": app.size = CGSize(width: 5120, height: 1440)
         case "superseded": app.setupGeneration += 1
         // The panel left the online list because it mirrors the new display already.
@@ -168,17 +177,17 @@ for wake in [true, false] {
         var ok: Bool
         switch change {
         case "stable", "fractional", "unknown", "deep mirror", "stream fallback":
-            ok = manager.pinned == 120 && app.isActive && manager.destroyed == nil
+            ok = manager.pinned == 120 && app.repinned == 120 && app.isActive && manager.destroyed == nil
         case "stream": ok = manager.pinned == nil && app.isActive && app.streamActive && manager.destroyed == nil
         case "superseded": ok = manager.pinned == nil && manager.destroyed == nil
-        default: ok = manager.pinned == nil && manager.destroyed == 42 && app.wasDisconnected == UserDefaults.autoApply && !app.isSettingUp
+        default: ok = manager.pinned == nil && manager.destroyed == 42 && app.wasDisconnected == retries && !app.isSettingUp
         }
         if ok && manager.destroyed != nil {
             app.online = true
             app.size = CGSize(width: 7680, height: 2160)
             app.handleDisplayConfigurationChange()
             for _ in 0..<6 where !DispatchQueue.pending.isEmpty { DispatchQueue.advance() }
-            if UserDefaults.autoApply {
+            if retries {
                 ok = app.isActive && manager.created == app.rate && manager.pinned == app.rate
             } else {
                 ok = manager.pinned == nil && StatusWindowController.status.contains("manually")

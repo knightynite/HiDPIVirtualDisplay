@@ -1,0 +1,47 @@
+#!/bin/bash
+# Runs the display code of the app with simulated displays: dropouts, a second monitor, sleep and
+# wake, and the places of the other displays. It does not touch a display or a setting of this Mac.
+#   Tests/displays.sh               all cases
+#   Tests/displays.sh "lid" -v      the cases whose names start with "lid", with the log
+#   Tests/displays.sh --keep-released   macOS keeps a released virtual display until the app ends
+# APP_SOURCE can name another HiDPIDisplayApp.swift, for example the one of an older version.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source="${APP_SOURCE:-Sources/HiDPIDisplayApp.swift}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+functions="suppressArrangementSaving lookForWaitingMonitor screensDidWake periodicDisplayCheck handleWakeFromSleep
+assessDisplayStateAfterWake displayIsOnline ensureMirrorIntact logReturnedPanel scheduleAdaptiveSyncRepin pollAdaptiveSyncRepin
+repinIfDeepMirrorFormed reassertPreferencesAfterSetup handleDisplayConfigurationChange findRealPhysicalMonitor
+hasOrphanedVirtualDisplay scheduleDisconnectConfirmation confirmDisconnect rebuildAfterFailedMirror cleanupAfterDisconnect disableHiDPIForDisconnect
+checkAndRestoreFromCrash migratePresetName restorePreset saveCurrentPreset clearSavedPreset cleanupStaleState
+applicationWillTerminate checkCurrentState applyHDRPreference displayFingerprint displaysNextTo arrangementKey
+currentArrangementKey savedArrangements displaysChangedToKnownSet saveCurrentDisplayArrangement scheduleSaveDisplayArrangement
+scheduleArrangementRestore monitorShowsVirtualDisplay virtualDisplayHasPresetSize restoreArrangementWhenPanelModeIsOurs
+restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset
+disableHiDPISync createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay saveMonitorFingerprint
+displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne canHoldMirror connectedMonitorMatchesSavedPreset disableHiDPIAction quitApp"
+
+{
+    cat Tests/displays/world.swift
+    echo "    // ---- from the app"
+    sed -n '/^    private let k[A-Za-z]*Key = /p; /^    private let maxMirrorRetries = /p; /^    enum ArrangementRestore /p' "$source"
+    echo "    func launch() {"
+    sed -n '/^        \/\/ Restore wasDisconnected state from UserDefaults/,/^        \/\/ Check for updates in background/p' "$source"
+    echo "    }"
+    echo "    func startOfRelaunch(planned: Bool) {"
+    sed -n '/^    func relaunchApp(planned/,/^    }/ { /if planned {/p; }' "$source"
+    echo "    }"
+    for name in $functions; do
+        code="$(sed -En "/^    (@objc |private )?func $name\(/,/^    }/ { s/@objc //; s/CGDisplayCopyDisplayMode\(/DisplayMode(/; p; }" "$source")"
+        if [ -n "$code" ]; then echo "$code"
+        elif [ -z "${APP_SOURCE:-}" ]; then echo "Function $name is not in $source" >&2; exit 1; fi
+    done
+    echo "}"
+    grep -q 'func screensDidWake()' "$source" && echo 'func wakeScreens() { World.app?.screensDidWake() }' || echo 'func wakeScreens() { World.app?.screensAsleep = false }'
+    sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' "$source"
+    cat Tests/displays/cases.swift
+} > "$work/main.swift"
+swiftc -parse-as-library -Onone -suppress-warnings -o "$work/displays" "$work/main.swift"
+"$work/displays" "$@"
