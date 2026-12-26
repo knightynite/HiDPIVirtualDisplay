@@ -153,6 +153,13 @@ func monitorCases() {
             after(seconds); if World.index(id) != nil { size(5120, 1440, captured: false) }; World.notify("the game ends"); after(60)
             expectSetup("after the game", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display")
             expect(saved() == before, "places were saved for \(saved().filter { !before.contains($0) })") } } }
+    // macOS 27 opens the app again when it ends with its icon in the menu bar while the displays change (measured on macOS 27.2).
+    for how in ["Quit in the menu", "macOS ends the app"] {
+        scenario("\(how): the menu bar icon goes before the displays change") { start([LAPTOP, G9], below, main: "laptop"); let before = logLines.count
+            if how.hasPrefix("Quit") { World.app!.quitApp() } else { NSApp.terminate(nil) }; after(5); let lines = Array(logLines[before...])
+            guard let icon = lines.firstIndex(where: { $0.contains("the menu bar icon is gone") }), let change = lines.firstIndex(where: { $0.contains("the app ends the mirror") }) else { return expect(false, "no icon or no mirror ended") }
+            expect(icon < change, "the displays changed first"); expect(lines.filter { $0.contains("the app ends the mirror") }.count == 1, "more than one teardown")
+            expect((UserDefaults.standard.string(forKey: "lastActivePreset") == nil) == how.hasPrefix("Quit"), "the saved preset is \(UserDefaults.standard.string(forKey: "lastActivePreset") ?? "gone")") } }
     scenario("one monitor: the virtual display is gone, the G9 stays") { start([LAPTOP, G9], below); let id = World.app!.currentVirtualID
         World.displays.removeAll { $0.id == id }; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("macOS removes the virtual display"); after(45)
         expectSetup("later", below); expect(World.app!.currentVirtualID != id, "the old virtual display") }

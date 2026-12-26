@@ -332,6 +332,8 @@ final class App {
     func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { nativePixelSize(id) }
     func stopDisplayChangeMonitoring() {}
+    var quitsFromMenu = false
+    func removeMenuBarIcon() { note("app", "the menu bar icon is gone") }
     func startDisplayChangeMonitoring() { periodic() }
     private func periodic() {
         Clock.after(30, process: Clock.process) { [weak self] in self?.periodicDisplayCheck(); self?.periodic() }

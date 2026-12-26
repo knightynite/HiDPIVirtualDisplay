@@ -767,6 +767,7 @@ struct HiDPIDisplayApp: App {
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
+    private var quitsFromMenu = false       // Quit in the menu ends the preset. Each other end of the app keeps it
     private var currentPresetName = ""
     private var isActive = false
     private var currentVirtualID: CGDirectDisplayID = 0
@@ -1915,7 +1916,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupGeneration += 1  // Cancel any in-flight setup steps
         isSettingUp = false   // A cancelled setup step won't clear this itself
 
-        // After the menu Quit the preset is off already, and the arrangement is saved.
+        // Without a preset, macOS shows a layout of its own.
         if !isRestarting && isActive {
             saveCurrentDisplayArrangement(force: true)
         }
@@ -2131,13 +2132,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if secondCopyMessageIsOpen { return }
         debugLog("App terminating - cleaning up...")
 
-        // Stop monitoring
+        // Stop monitoring. The teardown changes the displays, and the handler
+        // answered that by attaching the mirror again.
         stopDisplayChangeMonitoring()
+        removeMenuBarIcon()
 
-        // Disable HiDPI but preserve preset for auto-restore on next launch
-        disableHiDPIForDisconnect()
+        if quitsFromMenu {
+            disableHiDPISync()
+        } else {
+            // Disable HiDPI but preserve preset for auto-restore on next launch
+            disableHiDPIForDisconnect()
+        }
 
         debugLog("Cleanup complete, terminating")
+    }
+
+    /// macOS 27 draws the menu bar icon again for each display when the displays
+    /// change. The teardown changes them, and when the app ended at that moment,
+    /// macOS opened it again to get the icon (measured: after 6 of 16 quits, with
+    /// another display as the main display). So the icon goes first.
+    /// Only call this while the app terminates: at each other time, AppKit also
+    /// forgets the place that the user gave to the icon.
+    private func removeMenuBarIcon() {
+        guard #available(macOS 27, *), let item = statusItem else { return }
+        statusItem = nil
+        NSStatusBar.system.removeStatusItem(item)
     }
 
     func checkCurrentState() {
@@ -4222,10 +4241,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func quitApp() {
         debugLog("Quit requested by user")
-        // The teardown changes the displays, and the handler answered that by
-        // attaching the mirror again.
-        stopDisplayChangeMonitoring()
-        disableHiDPISync()
+        // applicationWillTerminate() does the teardown.
+        quitsFromMenu = true
         NSApp.terminate(nil)
     }
 }
