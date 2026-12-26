@@ -69,7 +69,7 @@ final class Setup {
     // The mirror check. As in the real one, a stream that ended asleep gets no mirror
     // while the screens sleep, and its wait ends only when the mirror is there.
     var mirrorIntact = false, mirrorChecks = 0
-    @discardableResult func ensureMirrorIntact() -> Bool {
+    @discardableResult func ensureMirrorIntact(afterDisplayChange: Bool = false) -> Bool {
         if streamFallbackPending && screensAsleep { return false }
         mirrorChecks += 1
         if streamFallbackPending && mirrorIntact { streamFallbackPending = false }
@@ -132,7 +132,8 @@ final class Setup {
     func notchMenuBarWanted() -> Bool { false }
     // A game in full screen that captured the monitor. See displays.sh.
     var monitorIsCaptured = false
-    func anotherAppHoldsTheMonitor() -> Bool { monitorIsCaptured }
+    func anotherAppHoldsADisplay() -> Bool { monitorIsCaptured }
+    func restoreAfterOtherApp() { waitForMonitor() }
 SWIFT
 sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'

@@ -25,8 +25,9 @@ BOOL VDMNativePixelSize(CGDirectDisplayID displayID,
 BOOL VDMDisplayModeIsVRR(CGDirectDisplayID displayID, CGDisplayModeRef _Nullable mode);
 
 /// Whether an app has captured the display, as some games in full screen do.
-/// Until that app ends, macOS refuses a mirror and a mode change on the display
-/// (measured on macOS 27.2). NO when macOS does not tell.
+/// Until that app ends, macOS refuses each change of the displays by another app,
+/// also of a display that is not captured (measured on macOS 27.2.1). NO when
+/// macOS does not tell, and for an ID that is not a display.
 BOOL VDMDisplayIsCaptured(CGDirectDisplayID displayID);
 
 @interface VirtualDisplayManager : NSObject

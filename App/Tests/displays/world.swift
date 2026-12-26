@@ -91,7 +91,7 @@ struct Display {
     var deepMirror = false                       // macOS takes it out of the display list in the mirror
     var x = 0, y = 0, online = true, mirrors: UInt32 = 0
     var sizeOfOtherApp: (Int, Int)?              // another app holds a mode of its own
-    var captured = false                         // another app has it for itself: no mirror and no other mode (measured on macOS 27.2)
+    var captured = false                         // another app has it for itself
     var sizeInMirror: (Int, Int)?                // in the mirror it does not get the size of the virtual display
     var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
@@ -123,6 +123,8 @@ enum World {
     static func change(_ name: String, _ edit: (inout Display) -> Void) {
         for i in displays.indices where displays[i].name == name { edit(&displays[i]) }
     }
+    /// Then macOS refuses each change by another app, also of the other displays (measured on macOS 27.2.1).
+    static var someCaptured: Bool { displays.contains { $0.captured } }
     static var visible: [Display] { displays.filter { $0.online && $0.mirrors == 0 } }
     /// macOS picks: the built-in display is the main display, all others in a row to the right.
     static func defaultLayout() {
@@ -228,6 +230,7 @@ func CGConfigureDisplayOrigin(_ config: CGDisplayConfigRef?, _ id: UInt32, _ x: 
 }
 @discardableResult func CGCancelDisplayConfiguration(_ config: CGDisplayConfigRef?) -> CGError { newOrigins = []; return .success }
 @discardableResult func CGCompleteDisplayConfiguration(_ config: CGDisplayConfigRef?, _ option: CGConfigureOption) -> CGError {
+    if World.someCaptured { note("macOS", "the places are refused"); return .cannotComplete }
     World.placements += 1
     if World.displays.contains(where: { $0.sizeOfOtherApp != nil }) { World.placementsDuringOtherApp += 1 }
     if World.app?.screensAsleep == true { World.placementsAsleep += 1 }
@@ -252,6 +255,7 @@ final class VirtualDisplayManager {
     static func shared() -> VirtualDisplayManager { instance }
     var notchMenuBarEnabled = false, notchFailure: String?
     func resetAllMirroring() {
+        if World.someCaptured { return }
         var changed = false
         for i in World.displays.indices where World.displays[i].mirrors != 0 {
             World.displays[i].mirrors = 0; World.displays[i].online = true; changed = true
@@ -279,7 +283,7 @@ final class VirtualDisplayManager {
         guard let t = World.index(target), World.displays[t].online, World.index(source) != nil else { return false }
         let name = World.displays[t].name
         World.mirrorAttempts += 1
-        if World.mirrorFails.contains(name) || World.mirrorFailures > 0 || World.displays[t].captured || World.displays.contains(where: { $0.id == source && $0.captured }) {
+        if World.mirrorFails.contains(name) || World.mirrorFailures > 0 || World.someCaptured {
             World.mirrorFailures = max(0, World.mirrorFailures - 1)
             note("macOS", "the mirror to \(name) fails")
             if World.refusalsAreChanges && World.mirrorAttempts < 400 { World.notify("the mode of \(name) was changed and changed back") }   // an end also for code that never makes a pause
@@ -340,7 +344,7 @@ final class App {
     }
     // Another app can set a small mode on the virtual display. The real function puts the mode back.
     @discardableResult func ensureVirtualDisplayMode() -> Bool {
-        guard World.modeCorrectionWorks, let config = virtualDisplayConfig, let i = World.index(currentVirtualID), !World.displays[i].captured,
+        guard World.modeCorrectionWorks, let config = virtualDisplayConfig, let i = World.index(currentVirtualID), !World.someCaptured,
               World.displays[i].width != Int(config.logicalWidth) else { return true }
         World.displays[i].width = Int(config.logicalWidth); World.displays[i].height = Int(config.logicalHeight)
         World.notify("the app puts the mode of the virtual display back")

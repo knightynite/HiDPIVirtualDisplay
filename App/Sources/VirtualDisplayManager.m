@@ -646,7 +646,8 @@ BOOL VDMDisplayIsCaptured(CGDirectDisplayID displayID) {
     dispatch_once(&once, ^{
         fn = (CGDisplayIsCapturedFn)dlsym(RTLD_DEFAULT, "CGDisplayIsCaptured");
     });
-    return fn != NULL && fn(displayID) != 0;
+    // For an ID that is not a display, the answer is -1 (measured on macOS 27.2).
+    return fn != NULL && fn(displayID) == 1;
 }
 
 // SkyLight's per-mode VRR query. The mode number it takes is the CGS mode

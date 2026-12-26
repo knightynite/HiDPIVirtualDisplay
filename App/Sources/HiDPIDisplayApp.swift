@@ -1111,21 +1111,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // follow in either case.
         if isActive && !screensAsleep {
             if monitorWasAway {
-                // macOS refuses each mirror on a monitor that a game has captured. The end
-                // of the game is not always a display change. So wait, and look within 30 s.
-                if let monitor = findExternalDisplay(), VDMDisplayIsCaptured(monitor) {
+                // macOS refuses each mirror then. The end of the other app is not always a
+                // display change, so the first look after it tries.
+                if anotherAppHoldsADisplay() {
                     looksWithoutMirror = 0
                     return
                 }
-                // A virtual display that is gone needs a new one. When it is there,
-                // another app has the monitor, for example a game or a slide show. A new
-                // one would fail too, and the third failure ends the preset. So the app
-                // only tries the mirror again: after 30 s, 1, 2 and 4 minutes, then each
-                // 4 minutes. The end of the other app is a display change, and the app
-                // tries at once then.
+                // A virtual display that is gone needs a new one. When it is there, macOS
+                // refused the mirror for another reason. A new one would fail too, and the
+                // third failure ends the preset. So the app only tries the mirror again: at
+                // each display change, and after 30 s, 1, 2 and 4 minutes, then each 4 minutes.
                 let virtualDisplayIsGone = !displayIsOnline(currentVirtualID)
                 looksWithoutMirror += 1
                 if virtualDisplayIsGone || [1, 2, 4].contains(looksWithoutMirror) || looksWithoutMirror % 8 == 0 {
+                    mirrorRefusals = []
                     handleDisplayConfigurationChange()
                     if virtualDisplayIsGone && monitorWasAway && !streamFallbackPending && findExternalDisplay() != nil {
                         rebuildAfterFailedMirror()
@@ -1277,8 +1276,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if isActive && anotherAppHoldsTheMonitor() {
-            debugLog("Wake: another app holds the monitor, the mirror waits for it")
+        if isActive && anotherAppHoldsADisplay() {
+            debugLog("Wake: another app holds a display, the mirror waits for it")
             isSettingUp = false
             monitorWasAway = true
             return
@@ -1316,7 +1315,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// virtual display is never destroyed here, so windows don't move.
     /// Returns false when there is nothing usable to re-attach.
     @discardableResult
-    func ensureMirrorIntact() -> Bool {
+    func ensureMirrorIntact(afterDisplayChange: Bool = false) -> Bool {
         // findExternalDisplay (not findRealPhysicalMonitor) so that with
         // multiple externals we re-attach to the fingerprint-matched monitor,
         // not whichever one CoreGraphics lists first.
@@ -1359,11 +1358,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return true
         }
         // An attempt that macOS refuses can set the mode of the monitor and set it back.
-        // That is a display change too, and it starts the next attempt. So make a pause
-        // after five refusals in 20 s. The 30-second look goes on.
+        // That is a display change too, and it starts the next attempt. So the attempts
+        // at display changes make a pause after five refusals in 20 s. All others are
+        // real ones: after a refusal, their caller makes a new virtual display.
         let now = Date()
         mirrorRefusals.removeAll { now.timeIntervalSince($0) > 20 }
-        if mirrorRefusals.count >= 5 { return false }
+        if afterDisplayChange && mirrorRefusals.count >= 5 {
+            // Some seconds after the last attempt, this is a change by something else, for
+            // example the end of the other app. So the next 30-second look tries.
+            if let last = mirrorRefusals.last, now.timeIntervalSince(last) > 3 { looksWithoutMirror = 0 }
+            return false
+        }
         debugLog("Mirror link broken — re-attaching \(currentVirtualID) -> \(physical) without rebuild")
         let manager = VirtualDisplayManager.shared()
         let rate = getDisplayRefreshRate(physical)
@@ -1579,7 +1584,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Look before the repair too: another app can set a small mode on
                 // the virtual display, and macOS then moves the other displays.
                 let sizeWasOurs = virtualDisplayHasPresetSize()
-                let mirrorOk = ensureMirrorIntact()
+                let mirrorOk = ensureMirrorIntact(afterDisplayChange: true)
                 let sizeCorrected = !sizeWasOurs && virtualDisplayHasPresetSize()
                 if streamFallbackPending && !mirrorOk {
                     // Awake, and the mirror is not there yet. The displays can still be
@@ -1790,20 +1795,41 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Some games in full screen capture the display. macOS refuses the mirror until
-    /// they end, also for a new virtual display, and the third failure of a setup ends
-    /// the preset. So the app must not start a setup then. The end of the game is a
-    /// display change, and the app looks again at that. The 30-second look does too.
-    func anotherAppHoldsTheMonitor() -> Bool {
-        [findExternalDisplay() ?? 0, currentVirtualID].contains { $0 != 0 && VDMDisplayIsCaptured($0) }
+    /// Some games in full screen capture a display. Until they end, macOS refuses each
+    /// change of the displays by another app, also when they have captured a third
+    /// display (error 1004, measured on macOS 27.2.1). A setup fails then, and the third
+    /// failure ends the preset. So the app must not start one. The end of the game is not
+    /// always a display change, but the 30-second look sees it.
+    func anotherAppHoldsADisplay() -> Bool {
+        var displayList = [CGDirectDisplayID](repeating: 0, count: 32)
+        var displayCount: UInt32 = 0
+        CGGetOnlineDisplayList(32, &displayList, &displayCount)
+        return displayList[0..<Int(displayCount)].contains { VDMDisplayIsCaptured($0) }
+    }
+
+    /// The preset is off and another app holds a display: bring the preset back after it.
+    /// An attempt in that time was no failure of this Mac, so it does not count.
+    func restoreAfterOtherApp() {
+        UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
+        waitForMonitor()
+        if UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) { return }
+        // With Auto-Apply off, nothing else looks for the preset again.
+        guard let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return }
+        let generation = setupGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, generation == self.setupGeneration, !self.isActive,
+                  UserDefaults.standard.string(forKey: self.kLastPresetKey) == preset,
+                  self.connectedMonitorMatchesSavedPreset() else { return }
+            if self.screensAsleep { self.restoreAfterOtherApp() } else { self.restorePreset(preset) }
+        }
     }
 
     /// Virtual display didn't survive the dropout — full restore. The setup counts
     /// its failures and gives up after some of them.
     func rebuildAfterFailedMirror() {
         guard let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return }
-        if anotherAppHoldsTheMonitor() {
-            debugLog("Another app holds the monitor, the mirror waits for it")
+        if anotherAppHoldsADisplay() {
+            debugLog("Another app holds a display, the mirror waits for it")
             monitorWasAway = true
             return
         }
@@ -2046,11 +2072,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if anotherAppHoldsTheMonitor() {
-            debugLog("Another app holds the monitor, no restore now")
-            // A try during the game was no failure of this Mac, so it does not count.
-            UserDefaults.standard.set(0, forKey: kMirrorFailureCountKey)
-            waitForMonitor()
+        if anotherAppHoldsADisplay() {
+            debugLog("Another app holds a display, no restore now")
+            restoreAfterOtherApp()
             return
         }
 
@@ -2784,10 +2808,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sizeCounts = !streamActive && displayIsOnline(targetExternalDisplayID)
         if sizeCounts && panelSize == virtualSize { mirroredPanelHasVirtualSize = true }
         let anotherSize = sizeCounts && mirroredPanelHasVirtualSize && panelSize != virtualSize
-        if !monitorShowsVirtualDisplay() || anotherSize {
+        // macOS refuses to move a display while another app has captured one.
+        if !monitorShowsVirtualDisplay() || anotherSize || anotherAppHoldsADisplay() {
             if !arrangementWaitLogged {
                 arrangementWaitLogged = true
-                debugLog("Arrangement: the monitor is at \(Int(panelSize.width))x\(Int(panelSize.height)), the virtual display is \(Int(virtualSize.width))x\(Int(virtualSize.height)); another app holds the monitor or it is away, restore waits")
+                debugLog("Arrangement: the monitor is at \(Int(panelSize.width))x\(Int(panelSize.height)), the virtual display is \(Int(virtualSize.width))x\(Int(virtualSize.height)); another app holds a display or the monitor is away, restore waits")
             }
             return
         }
@@ -3397,8 +3422,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int) {
         guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
               CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
-        if anotherAppHoldsTheMonitor() {
-            debugLog("Another app holds the monitor, the mirror waits for it")
+        if anotherAppHoldsADisplay() {
+            debugLog("Another app holds a display, the mirror waits for it")
             monitorWasAway = true
             return
         }
@@ -3634,7 +3659,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let failCount = UserDefaults.standard.integer(forKey: kMirrorFailureCountKey) + 1
             UserDefaults.standard.set(failCount, forKey: kMirrorFailureCountKey)
 
-            if failCount < maxMirrorRetries && UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) {
+            if anotherAppHoldsADisplay() {
+                debugLog("Another app holds a display, the preset waits for it")
+                StatusWindowController.shared.updateStatus("Waiting for an app in full screen...")
+                restoreAfterOtherApp()
+            } else if failCount < maxMirrorRetries && UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) {
                 // Allow retry — set wasDisconnected so periodic check will auto-apply
                 wasDisconnected = true
                 UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)

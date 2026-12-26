@@ -140,9 +140,42 @@ func monitorCases() {
     scenario("a game captures the monitor, the user picks a preset in that time, and macOS refuses 2 mirrors after the game") { start([LAPTOP, G9], below, main: "laptop")
         World.change("G9") { $0.captured = true; $0.mirrors = 0 }; World.notify("the game starts"); after(5); choose(preset); after(30); World.mirrorFailures = 2
         World.change("G9") { $0.captured = false }; World.notify("the game ends"); after(60); expectSetup("after the game", below, main: "laptop") }
-    scenario("a game captures the monitor, the app starts in that time, and Auto-Apply on Reconnect is off") { start([LAPTOP, G9]); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
-        func restart() { World.app!.applicationWillTerminate(Notification(name: Notification.Name("end"))); World.endApp(); after(5); World.startApp() }
-        World.change("G9") { $0.captured = true; $0.mirrors = 0 }; restart(); after(60); expectIdle("in the game"); World.change("G9") { $0.captured = false }; World.notify("the game ends"); after(60); restart(); after(60); expectSetup("after the game and a new start") }
+    // A game on another display, for example the screen of a MacBook, or on the virtual display. macOS refuses the mirror then too (measured on macOS 27.2.1).
+    // The end of a capture alone is no display change.
+    func endTheApp() { World.app!.applicationWillTerminate(Notification(name: Notification.Name("end"))); World.endApp(); after(5) }
+    func savedPreset() -> String { UserDefaults.standard.string(forKey: "lastActivePreset") ?? "gone" }
+    for who in ["laptop", "virtual"] { for seconds in [30.0, 100, 700] {
+        for how in ["the G9 leaves for 5 s", "the G9 leaves for 5 s and macOS puts the mirror back", "the Mac sleeps and wakes, and the mirror is gone", "the G9 leaves for 40 s", "the virtual display goes away", "the app starts", "the user picks another preset", "the user picks the same preset"] {
+            let sameOne = ["leaves for 5 s", "sleeps"].contains { how.contains($0) }; if who == "virtual" && !sameOne { continue }      // without the virtual display there is no capture
+            scenario("a game captures the \(who) display for \(Int(seconds)) s, \(how) in that time") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID, other = how.contains("another preset")
+                if how == "the app starts" { endTheApp() }; World.change(who) { $0.captured = true }; if how == "the app starts" { World.startApp() }; after(5)
+                if how.contains("leaves") { World.unplug("G9"); after(how.contains(" 5 s") ? 5 : 40); World.plug(G9, mirrorBack: how.contains("puts")) }
+                if how.contains("sleeps") { screensSleep(); after(60); World.change("G9") { $0.mirrors = 0 }; macWakes() }
+                if how.contains("goes away") { World.displays.removeAll { $0.id == id }; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the virtual display goes away") }
+                if how.contains("picks") { choose(other ? otherPreset : preset) }
+                after(seconds); World.change(who) { $0.captured = false }; after(60)
+                if other { expectSetup("after the game") } else { expectSetup("after the game", below, main: "laptop") }
+                if sameOne { expect(World.app!.currentVirtualID == id, "a new virtual display") }; expect(savedPreset() == (other ? otherPreset : preset), "the saved preset is \(savedPreset())") } } } }
+    for who in ["G9", "laptop"] { for seconds in [3.0, 30, 100, 700] { for how in ["the app starts", "the app starts, and the Mac sleeps and wakes", "the user picks another preset", "the user switches HiDPI off", "the G9 leaves for good"] {
+        scenario("a game captures the \(who) display for \(Int(seconds)) s, \(how) in that time, and Auto-Apply on Reconnect is off") { start([LAPTOP, G9], below, main: "laptop"); UserDefaults.standard.set(false, forKey: "autoApplyOnConnect")
+            endTheApp(); World.change(who) { $0.captured = true }; World.startApp(); after(2.5); let other = how.contains("another preset")
+            if how.contains("sleeps") { screensSleep(); after(60); macWakes() }; if how.contains("picks") { choose(otherPreset) }; if how.contains("off") { World.app!.disableHiDPIAction() }; if how.contains("good") { World.unplug("G9") }
+            after(seconds); World.change(who) { $0.captured = false }; after(75)
+            if how.contains("off") || how.contains("good") { expectIdle("after the game") } else if other { expectSetup("after the game") } else { expectSetup("after the game", below, main: "laptop") }
+            expect(savedPreset() == (how.contains("off") ? "gone" : other ? otherPreset : preset), "the saved preset is \(savedPreset())") } } } }
+    scenario("a game captures the monitor after the start of a setup, and macOS had refused two mirrors before") { start([LAPTOP, G9], below, main: "laptop"); endTheApp(); World.mirrorFailures = 2
+        func setups() -> Int { logLines.filter { $0.contains(">>> Auto-restoring preset") }.count }; let before = setups(); World.startApp(); for _ in 0..<800 where setups() < before + 3 { after(0.25) }
+        expect(setups() == before + 3, "\(setups() - before) setups"); World.change("G9") { $0.captured = true }; after(60); World.change("G9") { $0.captured = false }; after(60); expectSetup("after the game", below, main: "laptop") }
+    // Each attempt that macOS refuses is a display change here, as a wrong mode of the monitor would be. After five of them the app makes a pause.
+    for away in [1.0, 2, 3] { scenario("macOS refuses five mirrors, and then the G9 is away for \(away) s") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+        World.refusalsAreChanges = true; World.mirrorFailures = 5; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); for _ in 0..<40 where World.mirrorFailures > 0 { after(0.5) }; expect(World.mirrorFailures == 0, "\(World.mirrorFailures) refusals to come")
+        World.unplug("G9"); after(away); World.plug(G9); let back = Clock.now; after(30); expectMirror(after: back, within: 10); expectSetup("back", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } }
+    scenario("macOS refuses five mirrors, and then the Mac wakes") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+        World.refusalsAreChanges = true; World.mirrorFailures = 5; World.change("G9") { $0.mirrors = 0 }; World.macOSLayout(); World.notify("the mirror ends"); for _ in 0..<40 where World.mirrorFailures > 0 { after(0.5) }; macWakes(); after(30)
+        expectSetup("awake", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") }
+    for seconds in [25.0, 40, 65, 70, 75, 130, 245, 250, 255, 490, 725] { scenario("another app holds the monitor for \(Int(seconds)) s without a capture, and each attempt is a display change") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
+        World.refusalsAreChanges = true; World.mirrorFails = ["G9"]; World.change("G9") { $0.mirrors = 0; $0.sizeOfOtherApp = (1920, 1080) }; World.macOSLayout(); World.notify("the show starts"); after(seconds)
+        World.mirrorFails = []; World.change("G9") { $0.sizeOfOtherApp = nil }; let end = Clock.now; World.notify("the show ends"); after(45); expectMirror(after: end, within: 31); expectSetup("after the show", below, main: "laptop"); expect(World.app!.currentVirtualID == id, "a new virtual display") } }
     for seconds in [30.0, 300] { for how in ["", ", the monitor leaves for 5 s in that time", ", the Mac sleeps and wakes in that time"] {
         scenario("a game captures the virtual display with another size for \(Int(seconds)) s\(how)") { start([LAPTOP, G9], below, main: "laptop"); let id = World.app!.currentVirtualID
             func size(_ width: Int, _ height: Int, captured: Bool) { let i = World.index(id)!; World.displays[i].width = width; World.displays[i].height = height; World.displays[i].captured = captured; World.macOSLayout() }
