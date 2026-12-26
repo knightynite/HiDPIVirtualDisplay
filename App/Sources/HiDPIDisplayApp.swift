@@ -673,7 +673,15 @@ class UpdateChecker {
         guard created == errSecSuccess, let code = staticCode else {
             return "no code signature, status \(created)"
         }
-        let text = "anchor apple generic and certificate leaf[subject.OU] = \"\(releaseTeamID)\"" as CFString
+        // The two fields stand for Apple's Developer ID authority and for a
+        // Developer ID Application certificate. The team alone also fits the
+        // team's development certificates.
+        let text = """
+            anchor apple generic \
+            and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+            and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+            and certificate leaf[subject.OU] = "\(releaseTeamID)"
+            """ as CFString
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(text, [], &requirement) == errSecSuccess,
               let req = requirement else {
