@@ -322,7 +322,10 @@ struct LinkInfo {
 /// every mirrored preset flashed at 120 Hz when Spotlight animated under full
 /// GPU load on at least one of them, the base M5 also flashed with Spotlight
 /// alone and showed a few thin lines at 60 Hz, a smaller preset was no better,
-/// and the panel's own modes never flashed. See docs/pink-flashes.md.
+/// and the panel's own modes never flashed. 60 Hz gives fewer flashes, but not
+/// none: the M4 Max with a busy GPU had 11 in one run, and a user with a base M5
+/// saw pink boxes in 1 and black boxes in 3 of 10 Spotlight openings (issue
+/// #11). See docs/pink-flashes.md.
 struct ArtifactRisk {
     enum Level { case none, low, possible, high }
     var level: Level = .none
@@ -372,14 +375,14 @@ struct ArtifactRisk {
             risk.headline = baseChip
                 ? "Pink flashes: can appear when Spotlight opens, for \(load)"
                 : "Pink flashes: can appear when Spotlight opens under GPU load, for \(load)"
-            risk.advice = ["Settings > Refresh Rate > 60 Hz removes most of them", ownModes]
+            risk.advice = ["Settings > Refresh Rate > 60 Hz gives fewer flashes", ownModes]
         } else if baseChip {
             risk.level = .possible
             risk.headline = "Pink flashes: a few are possible for \(load)"
             risk.advice = [ownModes]
         } else {
             risk.level = .low
-            risk.headline = "Pink flashes: unlikely for \(load)"
+            risk.headline = "Pink flashes: a few are possible under GPU load, for \(load)"
         }
         return risk
     }
@@ -587,7 +590,7 @@ final class MonitorMenuController: NSObject, NSMenuDelegate {
             lines.append("GPU load now: \(gpu)%" + (gpu >= 85 ? " (high)" : ""))
         }
         if risk.level != .none {
-            lines.append("Estimate from your settings. The app cannot detect the boxes")
+            lines.append("Estimate from your settings. The app cannot detect the flashes")
         }
         return lines
     }
