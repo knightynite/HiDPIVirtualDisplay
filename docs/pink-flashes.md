@@ -104,10 +104,10 @@ I did not test these settings: Reduce Transparency, Reduce Motion, HDR off, a di
 
 ## Other known issues
 
-- **The 2.0x preset did not hold on the base M5 and the base M6 I tested (1.2.7 and earlier).** The app reported success. A second later the desktop was at 7680x2160 with very small text. Version 1.3.0 sets the monitor to its own 3840x1080 HiDPI mode for this preset, which needs no mirror. I tested that change on both Macs, and the mode held. The code does the same for the 2.0x presets of the other supported monitors, if the monitor offers that mode. I did not test this on those monitors. The separate command-line tool still mirrors this preset.
+- **The 2.0x preset did not hold on the base M5 and the base M6 I tested (1.2.7 and earlier).** The app reported success. A second later the desktop was at 7680x2160 with very small text. Version 1.3 sets the monitor to its own 3840x1080 HiDPI mode for this preset, which needs no mirror. I tested that change on both Macs, and the mode held. The code does the same for the 2.0x presets of the other supported monitors, if the monitor offers that mode. I did not test this on those monitors. The separate command-line tool still mirrors this preset.
 - **The 2.0x preset as a mirror was not free of flashes.** On the M4 Max, where the mirror did hold, I counted 8 flashes with GPU load. The monitor's own mode replaces it for that reason too.
 - **A busy GPU slows the mirror on the M4 Max.** With the GPU at 100% the 5120x1440 preset delivered about 20 new frames each second in place of 120. The base M5 and base M6 delivered 60 to 105 in the same test. The monitor's own modes stayed above 99.
-- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this in 1.3.0 (issue #20). The contributor tested the fix on a base M4 with 1.2.7. I did not test 1.3.0 with Adaptive Sync off.
+- **A restart loop with Adaptive Sync off (1.2.7 and earlier).** The app read a healthy mirror as a disconnect and restarted. A contributor fixed this in version 1.3 (issue #20). The contributor tested the fix on a base M4 with 1.2.7. I did not test version 1.3 with Adaptive Sync off.
 - **Variable refresh is not available with a preset.** The app drives the panel at a fixed rate while a virtual display is active.
 
 ## Why the app cannot fix the flashes at 120 Hz
@@ -116,9 +116,9 @@ A Mac cannot drive this panel at 5120x1440 HiDPI by itself. The only way I know 
 
 I looked for another route. The virtual display interface that the app uses has no option for a fractional scale. Display override files and EDID changes do not lift the limit on recent Macs.
 
-## Stream in place of the mirror (experimental, 1.3.0)
+## Stream in place of the mirror (experimental, new in 1.3)
 
-Version 1.3.0 has a setting that shows the virtual display on the monitor without the macOS mirror: **Settings > Stream in Place of Mirror (Experimental)**. It is off by default and needs macOS 14 or later. The app captures the virtual display and shows the picture in a window that covers the monitor.
+Version 1.3 has a setting that shows the virtual display on the monitor without the macOS mirror: **Settings > Stream in Place of Mirror (Experimental)**. It is off by default and needs macOS 14 or later. The app captures the virtual display and shows the picture in a window that covers the monitor.
 
 What I measured on a base M6 Mac mini, with the same camera position for both:
 
@@ -130,7 +130,7 @@ What I measured on a base M6 Mac mini, with the same camera position for both:
 
 The small marks that remain with the stream are at the edge of a moving test window. They are in the mirror run too.
 
-I ran the same camera test on an M4 Max with the 1.3.0 code on December 21, 2026. The mirror and the stream had three runs each. No run showed a flash, so that session does not compare the flashes. It does show the cost of the stream on that Mac. An animated test page was on the screen in each run. Each column has two runs at 4389x1234 and one run at 5120x1440, and the delay is from the 5120x1440 preset:
+I ran the same camera test on an M4 Max with an earlier 1.3.0 test build on December 21, 2026. The mirror and the stream had three runs each. No run showed a flash, so that session does not compare the flashes. It does show the cost of the stream on that Mac. An animated test page was on the screen in each run. Each column has two runs at 4389x1234 and one run at 5120x1440, and the delay is from the 5120x1440 preset:
 
 | | Mirror | Stream |
 |---|---|---|
