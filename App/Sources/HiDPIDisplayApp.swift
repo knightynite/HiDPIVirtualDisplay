@@ -1112,8 +1112,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isActive && !screensAsleep {
             if monitorWasAway {
                 // macOS refuses each mirror then. The end of the other app is not always a
-                // display change, so the first look after it tries.
-                if anotherAppHoldsADisplay() {
+                // display change, so the first look after it tries. Without a monitor, the
+                // look goes on: the monitor can stay away, and then the preset ends.
+                if findExternalDisplay() != nil && anotherAppHoldsADisplay() {
                     looksWithoutMirror = 0
                     return
                 }
@@ -1565,6 +1566,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             if realMonitor == nil {
                 debugLog("Physical monitor not found - confirming before cleanup")
+                saveArrangementTimer?.invalidate()   // the places are those of macOS now
                 monitorWasAway = true
                 scheduleDisconnectConfirmation()
                 return
@@ -1601,6 +1603,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // The monitor is not in the mirror. What macOS shows now is not
                     // the arrangement of the user, so nothing is saved.
                     debugLog("Arrangement: no save, the mirror is not back")
+                    saveArrangementTimer?.invalidate()
                     monitorWasAway = true
                     return
                 }
@@ -3419,12 +3422,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// equal the panel's: the panel is left at its native grid at 1x, which on
     /// a dual 4K panel is unreadably small. Tear down, put the panel back in
     /// its default HiDPI mode and say so. No retry: this does not fix itself.
-    func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int) {
+    func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int, secondLook: Bool = false) {
+        // A monitor that has left cannot mirror. The code for a dropout has it then.
         guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
-              CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
+              displayIsOnline(externalID), CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
         if anotherAppHoldsADisplay() {
             debugLog("Another app holds a display, the mirror waits for it")
             monitorWasAway = true
+            return
+        }
+        if !secondLook {
+            // When a game ends, macOS needs a moment to put the mirror back (measured: up to 0.4 s).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation, secondLook: true)
+            }
             return
         }
         debugLog("ERROR: mirror \(virtualID) -> \(externalID) is not attached after setup, undoing")
@@ -3649,6 +3660,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             isSettingUp = false
             debugLog("Mirror failed, cleaning up...")
+            let refusedForOtherApp = anotherAppHoldsADisplay()   // it can hold the virtual display, which goes away now
             stopStream(restorePanel: true)   // undo the stream arrangement, if one was made
             manager.destroyVirtualDisplay(virtualID)
             currentVirtualID = 0
@@ -3659,7 +3671,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let failCount = UserDefaults.standard.integer(forKey: kMirrorFailureCountKey) + 1
             UserDefaults.standard.set(failCount, forKey: kMirrorFailureCountKey)
 
-            if anotherAppHoldsADisplay() {
+            if refusedForOtherApp {
                 debugLog("Another app holds a display, the preset waits for it")
                 StatusWindowController.shared.updateStatus("Waiting for an app in full screen...")
                 restoreAfterOtherApp()
@@ -3844,6 +3856,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rebuildMenu()
             return
         }
+        if anotherAppHoldsADisplay() {
+            // macOS refuses each mirror until the other app ends. The 30-second look tries again.
+            debugLog("Stream: another app holds a display, the mirror waits for it")
+            streamFallbackPending = true
+            return
+        }
         // No stream and no mirror: every window is on a display nobody can see.
         // Start again from a clean state; the restore applies the preset again.
         debugLog("Stream: the mirror did not start, restarting to recover")
@@ -3888,6 +3906,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         debugLog("Stream: the screens are awake, putting the mirror back")
         if ensureMirrorIntact() { return }
+        if anotherAppHoldsADisplay() {
+            debugLog("Stream: another app holds a display, the mirror waits for it")
+            return
+        }
         streamFallbackPending = false
         debugLog("Stream: the mirror did not start, restarting to recover")
         isRestarting = true

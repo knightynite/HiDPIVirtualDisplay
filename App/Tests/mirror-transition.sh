@@ -37,7 +37,7 @@ struct DispatchQueue {
 final class VirtualDisplayManager {
     static let instance = VirtualDisplayManager()
     static func shared() -> VirtualDisplayManager { instance }
-    var created: Double?, pinned: Double?
+    var created: Double?, pinned: Double?, refuses = false
     var destroyed: UInt32?
     var notchMenuBarEnabled = false
     var notchFailure: String?
@@ -49,6 +49,7 @@ final class VirtualDisplayManager {
         return 42
     }
     func mirrorDisplay(_ source: UInt32, toDisplay: UInt32, atRate: Double) -> Bool {
+        if refuses { return false }
         pinned = atRate
         return true
     }
@@ -101,6 +102,7 @@ final class Setup {
     func saveCurrentDisplayArrangement(force: Bool = false) {}
     func scheduleSaveDisplayArrangement() {}
     var arrangementRestorePending = false, monitorWasAway = false, mirroredPanelHasVirtualSize = false
+    var saveArrangementTimer: Timer?
     func scheduleArrangementRestore() {
         arrangementRestorePending = true
         DispatchQueue.main.asyncAfter(deadline: .now()) { self.arrangementRestorePending = false }
@@ -277,6 +279,37 @@ for change in ["asleep", "asleep, no mirror after the wake", "asleep, monitor la
     if !ok {
         failures += 1
         print("FAIL stream ended \(change): checks=\(app.mirrorChecks) pin=\(String(describing: manager.pinned)) restarts=\(app.relaunches)")
+    }
+}
+// A game holds a display when the stream ends, or when the mirror must come back after a
+// sleep. macOS refuses the mirror then. The app must not restart itself for that: a restart
+// ends the virtual display. The look after the game puts the mirror back.
+for change in ["awake", "asleep"] {
+    checks += 1
+    DispatchQueue.pending = []
+    let manager = VirtualDisplayManager.shared()
+    manager.pinned = nil
+    manager.destroyed = nil
+    manager.refuses = true
+    let app = Setup()
+    app.isActive = true
+    app.currentVirtualID = 42
+    app.streamActive = true
+    app.relaunchAllowed = true   // a restart here is an error, and the checks below count it
+    app.monitorIsCaptured = true
+    app.screensAsleep = change == "asleep"
+    app.handleStreamStopped("test")
+    app.screensAsleep = false
+    for _ in 0..<3 where app.streamFallbackPending { app.finishStreamFallback(attempt: 1) }
+    var ok = app.relaunches == 0 && app.streamFallbackPending && app.mirrorChecks == 3 && manager.destroyed == nil
+    app.monitorIsCaptured = false
+    app.mirrorIntact = true
+    manager.refuses = false
+    app.finishStreamFallback(attempt: 1)
+    ok = ok && app.relaunches == 0 && !app.streamFallbackPending && app.mirrorChecks == 4
+    if !ok {
+        failures += 1
+        print("FAIL stream ended \(change), a game holds a display: checks=\(app.mirrorChecks) restarts=\(app.relaunches) waits=\(app.streamFallbackPending)")
     }
 }
 // The timer from the screen wake: with nothing to do it does nothing, it waits for a

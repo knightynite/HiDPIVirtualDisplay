@@ -330,7 +330,12 @@ final class App {
     struct MonitorMenu { func logSnapshot(_ log: (String) -> Void) {} }
     let monitorMenu = MonitorMenu()
     func rebuildMenu() {}
-    func verifyBackingScale(externalID: UInt32, config: PresetConfig) {}
+    // When the monitor shows a desktop of its own, the real function finds a scale of 1 there and looks again after 2 s.
+    func verifyBackingScale(externalID: UInt32, config: PresetConfig) {
+        guard isActive, currentVirtualID != 0, display(externalID)?.online == true, CGDisplayMirrorsDisplay(externalID) != currentVirtualID else { return }
+        let virtualID = currentVirtualID, generation = setupGeneration
+        Clock.after(2, process: Clock.process) { [weak self] in self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation) }
+    }
     func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { config.logicalWidth == 3840 && config.logicalHeight == 1080 }
     func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id)?.rate ?? 60 }
     func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
