@@ -531,7 +531,7 @@ class UpdateChecker {
     private func showUpdateAlert(release: GitHubRelease, latestVersion: String) {
         let alert = NSAlert()
         alert.messageText = "Update Available"
-        alert.informativeText = "G9 Helper \(latestVersion) is available (you have \(currentVersion)).\n\n\(release.name ?? "")\n\nWould you like to download it?"
+        alert.informativeText = "G9 Helper \(latestVersion) is available (you have \(currentVersion)).\n\n\(release.name ?? "")\n\nWould you like to download it? To install it, you quit G9 Helper and then choose your preset again."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "Download")
         alert.addButton(withTitle: "Later")
@@ -706,7 +706,9 @@ class UpdateChecker {
     private func showInstallInstructions() {
         let alert = NSAlert()
         alert.messageText = "Update Downloaded"
-        alert.informativeText = "The update has been downloaded and opened.\n\n1. Drag the new G9 Helper to Applications\n2. Replace the existing version\n3. Relaunch G9 Helper"
+        // Quit comes first: the new version closes itself while the old one
+        // runs. A Quit also clears the active preset.
+        alert.informativeText = "The update is downloaded and open in the Finder.\n\n1. Choose Quit in the G9 Helper menu.\n2. Drag the new G9 Helper to Applications and replace the old one.\n3. Open G9 Helper and choose your preset again."
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         present(alert)
