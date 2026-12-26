@@ -621,8 +621,10 @@ class UpdateChecker {
         let releasesPage = "github.com/\(repoOwner)/\(repoName)/releases"
         let downloadTask = URLSession.shared.downloadTask(with: url) { [weak self] tempURL, response, error in
             // The file work is done here and not in a block of the main queue:
-            // URLSession deletes its file when this handler returns, so such a
-            // block comes too late and the update is not saved.
+            // URLSession can delete its file as soon as this handler returns.
+            // On macOS 27.2 the file was gone in less than 2 ms, except while a
+            // connection was open that the same download had opened. With such a
+            // block, a first download was often saved and the next one was lost.
             func fail(_ message: String) {
                 DispatchQueue.main.async { self?.showError(message) }
             }
