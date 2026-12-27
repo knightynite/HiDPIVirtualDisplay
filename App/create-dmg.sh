@@ -12,7 +12,7 @@ APP_NAME="G9 Helper"
 DMG_NAME="G9.Helper"
 BUILD_DIR="build"
 DMG_DIR="${BUILD_DIR}/dmg"
-VERSION="1.3.1"
+VERSION="1.3.2"
 
 # The README, the site and the Homebrew cask link to this file name.
 DMG_FILE="${BUILD_DIR}/${DMG_NAME}-v${VERSION}.dmg"
@@ -89,7 +89,7 @@ ln -s /Applications "${DMG_DIR}/Applications"
 
 # Create README
 cat > "${DMG_DIR}/README.txt" << 'EOF'
-G9 Helper v1.3.1 - Free Software
+G9 Helper v1.3.2 - Free Software
 
 Unlock crisp HiDPI (Retina) scaling on Samsung Odyssey G9
 and other large monitors.
