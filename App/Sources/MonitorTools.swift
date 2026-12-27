@@ -28,11 +28,11 @@ struct MonitorContext {
     var isG9 = false                       // the monitor controls are offered for a G9 only
     var gateVendor: UInt32 = 0             // the monitor that the G9 check named. DDC/CI
     var gateModel: UInt32 = 0              // commands go to this vendor and model only.
-    /// A G9, or another monitor with its shape.
-    var hasShapeOfG9: Bool { return isG9 || MonitorContext.isShapeOfG9(width: nativeWidth, height: nativeHeight) }
+    var hasShapeOfG9 = false               // a G9, or another monitor with its shape
+    var isWide = false                     // these, or for example 3840x1200
 
     /// 32:9 in native pixels. A small side display can have this shape too (2560x720), and it does not count.
-    static func isShapeOfG9(width: Int, height: Int) -> Bool { return width >= 3840 && width >= 3 * height }
+    static func isShapeOfG9(width: Int, height: Int) -> Bool { return width >= 3840 && width * 9 == height * 32 }
 
     /// A Samsung panel with the native size of a G9 (57": 7680x2160, 49": 5120x1440),
     /// or with a product ID that the 57" G9 was seen to report. The ID changes

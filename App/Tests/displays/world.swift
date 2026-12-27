@@ -43,6 +43,7 @@ struct DispatchQueue {
     func asyncAfter(deadline: DispatchTime, execute: @escaping () -> Void) {
         Clock.after(deadline.time - Clock.now, process: Clock.process, execute)
     }
+    func async(execute: @escaping () -> Void) { Clock.after(0, process: Clock.process, execute) }
 }
 final class Timer {
     var valid = true
@@ -63,13 +64,15 @@ final class UserDefaults {
     func double(forKey key: String) -> Double { values[key] as? Double ?? 0 }
     func string(forKey key: String) -> String? { values[key] as? String }
     func dictionary(forKey key: String) -> [String: Any]? { values[key] as? [String: Any] }
+    func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
     func set(_ value: Any?, forKey key: String) { values[key] = value }
     func removeObject(forKey key: String) { values[key] = nil }
 }
 struct NSMenuItem { let representedObject: Any? }
-struct StatusWindowController {
+final class StatusWindowController {         // show(message:) and hide(after:) are those of the app
     static let shared = StatusWindowController()
-    func show(message: String) { World.window = message; World.windowOpened = Clock.now; World.windows += 1 }
+    var windowsShown = 0
+    func createAndShowWindow(message: String) { World.window = message; World.windowOpened = Clock.now; World.windows += 1 }
     func updateStatus(_ message: String) { if World.window != nil { World.window = message } }
     func hide() { World.window = nil }
 }
@@ -95,6 +98,7 @@ struct Display {
     var sizeOfOtherApp: (Int, Int)?              // another app holds a mode of its own
     var captured = false                         // another app has it for itself
     var sizeInMirror: (Int, Int)?                // in the mirror it does not get the size of the virtual display
+    var hasNativeModes = true                    // false: macOS does not give the list of its modes
     var frame: CGRect { CGRect(x: x, y: y, width: width, height: height) }
 }
 enum World {
@@ -123,6 +127,7 @@ enum World {
     static var leavesListInCall = false          // a display with deepMirror: in the call and not 3 s later. Nobody has seen it
     static var asMeasured = false                // see notifyMirror, placeholder and mirrorAgain
     static var inHandler = false, inMirrorBefore: [String: String] = [:]
+    static var leavesAtRead = 0                  // the G9 goes away just before the app reads the display list for the n-th time
     // The layout that macOS picks when the set of displays changes. It is not the user's.
     static var macOSLayout: () -> Void = defaultLayout
 
@@ -130,7 +135,7 @@ enum World {
         displays = []; app = nil; nextVirtualID = 100; notifications = [0.1]; virtualDisplaysEndAtOnce = true
         mirrorFails = []; mirrorFailures = 0; refusalsAreChanges = false; modeCorrectionWorks = true; starts = 0; mirrorCalls = []; mirrorAttempts = 0
         placementsDuringOtherApp = 0; placementsAsleep = 0; placements = 0; overlaps = []; macOSLayout = defaultLayout
-        oldMirror = nil; mirrorsEnded = []; window = nil; windows = 0; leavesListInCall = false; inHandler = false; inMirrorBefore = [:]
+        oldMirror = nil; mirrorsEnded = []; window = nil; windows = 0; leavesListInCall = false; inHandler = false; inMirrorBefore = [:]; leavesAtRead = 0
         heldOutOfMirror = []; creationFailures = 0; creationFailsWithOldOne = false; creationTakesMonitorAway = 0; creations = 0; panelModes = []
         failureTakesMonitorAway = 0; mirrorLasts = 0; mirrorEndIsTold = true
         logLines = []
@@ -250,6 +255,7 @@ enum World {
     }
 }
 func CGGetOnlineDisplayList(_ max: UInt32, _ list: UnsafeMutablePointer<UInt32>?, _ count: UnsafeMutablePointer<UInt32>?) -> CGError {
+    if World.leavesAtRead > 0 { World.leavesAtRead -= 1; if World.leavesAtRead == 0 { World.unplug("G9") } }
     let online = World.displays.filter { $0.online }
     for (i, d) in online.enumerated() { list?[i] = d.id }
     count?.pointee = UInt32(online.count)
@@ -274,7 +280,7 @@ func DisplayMode(_ id: UInt32) -> Mode? {
 }
 func VDMDisplayIsCaptured(_ id: UInt32) -> Bool { display(id)?.captured == true }
 func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -> Bool {
-    guard let d = display(id), d.online else { return false }
+    guard let d = display(id), d.online, d.hasNativeModes else { return false }
     width = Int(d.native.width); height = Int(d.native.height)
     return true
 }
@@ -294,7 +300,8 @@ func CGConfigureDisplayOrigin(_ config: CGDisplayConfigRef?, _ id: UInt32, _ x: 
     World.placements += 1
     if World.displays.contains(where: { $0.sizeOfOtherApp != nil }) { World.placementsDuringOtherApp += 1 }
     if World.app?.screensAsleep == true { World.placementsAsleep += 1 }
-    for new in newOrigins { let i = World.index(new.id)!; World.displays[i].x = Int(new.x); World.displays[i].y = Int(new.y) }
+    // The header of CoreGraphics: a place of its own takes a display out of its mirror.
+    for new in newOrigins { let i = World.index(new.id)!; World.displays[i].x = Int(new.x); World.displays[i].y = Int(new.y); World.displays[i].mirrors = 0 }
     let shown = World.visible
     for (i, a) in shown.enumerated() { for b in shown[(i + 1)...] where a.frame.intersects(b.frame) { World.overlaps.append("\(a.name) and \(b.name)") } }
     World.notify("the app placed the displays")
@@ -414,6 +421,9 @@ final class App {
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
     var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
     var presetWaits = false, looksWithoutMonitor = 0, failedSetups = 0, setupDropouts = 0, needsNewConnection = false, newConnections = 0, monitorMissingSince: Date?
+    var orphanStays = false, seenBack = false, disconnectConfirmations = 0
+    typealias MonitorIdentity = (vendor: Int, model: Int, serial: Int)
+    var savedBeforeChoice: (generation: Int, monitor: MonitorIdentity?)?, unnamedAtLastLook: Set<UInt32> = [], othersAtLastLook: Set<UInt32> = [], displayOfSetup: UInt32 = 0
     var presetWaitsForOtherApp = false, pickedMonitor: UInt32?, mirrorRefusals: [Date] = []      // in 1.3.1
     // The parts that this test does not look at.
     var streamActive = false, streamFallbackPending = false, streamSavedPanelMode: Int?
@@ -432,9 +442,9 @@ final class App {
         Clock.after(2, process: Clock.process) { [weak self] in self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation) }
     }
     func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { config.logicalWidth == 3840 && config.logicalHeight == 1080 }
-    func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id)?.rate ?? 60 }
-    func nativeRefreshRates(_ id: UInt32, includingVRR: Bool = false) -> [Double] { display(id).map { $0.nativeRates ?? [$0.rate] } ?? [] }
-    func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
+    func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id).map { $0.hasNativeModes ? $0.rate : 60 } ?? 60 }   // 60 without a list, as in the app
+    func nativeRefreshRates(_ id: UInt32, includingVRR: Bool = false) -> [Double] { display(id).map { $0.hasNativeModes ? $0.nativeRates ?? [$0.rate] : [] } ?? [] }
+    func nativePixelSize(_ id: UInt32) -> CGSize? { display(id).flatMap { $0.online && $0.hasNativeModes ? $0.native : nil } }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { nativePixelSize(id) }
     func stopDisplayChangeMonitoring() {}
     var quitsFromMenu = false

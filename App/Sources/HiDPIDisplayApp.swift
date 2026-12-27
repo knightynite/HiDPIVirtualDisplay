@@ -288,7 +288,10 @@ class StatusWindowController {
 
     private init() {}
 
+    private var windowsShown = 0
+
     func show(message: String) {
+        windowsShown += 1
         DispatchQueue.main.async { [weak self] in
             self?.createAndShowWindow(message: message)
         }
@@ -304,6 +307,14 @@ class StatusWindowController {
         DispatchQueue.main.async { [weak self] in
             self?.window?.close()
             self?.window = nil
+        }
+    }
+
+    /// Not the window of a later setup: that one closes its own.
+    func hide(after seconds: Double) {
+        let shown = windowsShown
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            if self?.windowsShown == shown { self?.hide() }
         }
     }
 
@@ -660,21 +671,23 @@ class UpdateChecker {
                 return
             }
 
-            // Move to Downloads folder
+            // Move to the Downloads folder. What has this name there stays, and the update gets a number.
             let downloadsURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-            let destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
+            let name = dmgAsset.name as NSString
+            var destURL = downloadsURL.appendingPathComponent(dmgAsset.name)
+            var number = 2
+            while (try? FileManager.default.attributesOfItem(atPath: destURL.path)) != nil {   // also a dead link
+                destURL = downloadsURL.appendingPathComponent("\(name.deletingPathExtension) \(number).\(name.pathExtension)")
+                number += 1
+            }
 
             do {
-                // Remove existing file if present
-                if FileManager.default.fileExists(atPath: destURL.path) {
-                    try FileManager.default.removeItem(at: destURL)
-                }
                 try FileManager.default.moveItem(at: tempURL, to: destURL)
             } catch {
                 fail("Could not save update: \(error.localizedDescription)")
                 return
             }
-            debugLog("Downloaded to the Downloads folder: \(dmgAsset.name)")
+            debugLog("Downloaded to the Downloads folder: \(destURL.lastPathComponent)")
 
             DispatchQueue.main.async {
                 // Open the DMG
@@ -822,6 +835,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let kBoundMonitorVendorKey = "boundMonitorVendor"
     private let kBoundMonitorModelKey = "boundMonitorModel"
     private let kBoundMonitorSerialKey = "boundMonitorSerial"
+    private let kBoundMonitorPixelsKey = "boundMonitorPixels"  // its native size, for example 5120x1440
+    private let kSeenTogetherKey = "monitorsSeenTogether"      // see noteOtherMonitors()
     private let kSavedDisplayArrangementsKey = "savedDisplayArrangements"
     private let kSavedMainDisplayFingerprintKey = "savedMainDisplayFingerprint"
     private let kEnableNotchMenuBarKey = "enableNotchMenuBar"  // Experimental: a virtual display with a notch, see notchMenuBarWanted()
@@ -867,10 +882,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // restore, reconnect restore, or manual apply from firing a stale
     // performMirror with display IDs that no longer exist.
     private var setupGeneration = 0
+    // 0: macOS does not have this value. A display without any identity has "unkn" as its vendor, and the app never saves that.
+    typealias MonitorIdentity = (vendor: Int, model: Int, serial: Int)
+    private var savedBeforeChoice: (generation: Int, monitor: MonitorIdentity?)?   // see applyPickedPreset()
+    private var displayOfSetup: CGDirectDisplayID = 0   // see completeSavedMonitor()
+    private var unnamedAtLastLook: Set<CGDirectDisplayID> = [], othersAtLastLook: Set<CGDirectDisplayID> = []   // see periodicDisplayCheck()
 
     // A disconnect confirmation pass is scheduled (debounce for transient
     // dropouts like DP link retraining on wake or monitor power-cycling).
     private var disconnectConfirmationPending = false
+    private var disconnectConfirmations = 0   // each dropout has its own
 
     // The app stops after some failed setups in a row. A monitor that goes away during the
     // setup is no failure. But the setup can be the reason, so that has a limit too.
@@ -879,6 +900,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var needsNewConnection = false    // the app stopped, or Auto-Apply was off. See lookForNewConnection()
     private var newConnections = 0            // after that, without a good setup
     private var monitorMissingSince: Date?    // distantFuture: it went away during the last setup
+    private var seenBack = false              // by the 30-second look, before the display change of its return
+    private var orphanStays = false           // the restart at the start of the app did not remove it
 
     // Display change observer
     private var displayObserver: Any?
@@ -983,6 +1006,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             relaunchApp(planned: false)
             return
         }
+        orphanStays = hasOrphanedVirtualDisplay()
 
         // Check for existing virtual display
         checkCurrentState()
@@ -1081,6 +1105,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !screensAsleep {
             if needsNewConnection { restoreLater() } else { forgetFailedSetups() }
         }
+        monitorMissingSince = nil   // a dark monitor can leave the display list
         screensAsleep = false
         // A stream that ended during the sleep left the monitor without the
         // mirror. The monitor needs some seconds to show up again.
@@ -1114,10 +1139,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         debugLog("Display change monitoring stopped")
     }
 
+    /// The app waits for a monitor that is not there now. So that is a disconnect also for the next start.
+    func noteDisconnect() {
+        if wasDisconnected && !isActive && !screensAsleep && !UserDefaults.standard.bool(forKey: kWasDisconnectedKey)
+            && !connectedMonitorMatchesSavedPreset() {
+            UserDefaults.standard.set(true, forKey: kWasDisconnectedKey)
+        }
+    }
+
     func periodicDisplayCheck() {
         // Don't trigger cleanup during setup or pending restart
         if isSettingUp || isRestarting { return }
 
+        noteDisconnect()
         if lookForWaitingPreset() { return }
         lookForNewConnection()
 
@@ -1159,6 +1193,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             } else {
                 looksWithoutMirror = 0
+                completeSavedMonitor()
+                // Another monitor can come in a sleep or during a game, and macOS does not always tell.
+                let others = Set(displaysNextTo(currentVirtualID).map { $0.id }), before = othersAtLastLook
+                noteOtherMonitors(stayed: others.intersection(before))
+                othersAtLastLook = others
+                // A change of its size is not always told either, and a correction can have no effect. The end of
+                // a game is not always told, and then the set of displays that the app noted is an old one.
+                // A display without an identity is about to go or has just come. If it stays, it is one of a hub.
+                // One that had its identity at the last look is still at its place, and it needs no restore.
+                let unnamed = displaysWithoutIdentity(), isKnown = unnamed.isSubset(of: unnamedAtLastLook)
+                let otherSet = currentArrangementKey() != lastArrangementKey, otherDisplays = otherSet && isKnown
+                if otherSet && !unnamed.isSubset(of: unnamedAtLastLook.union(before)) { lastArrangementKey = nil }
+                unnamedAtLastLook = unnamed
+                if !anotherAppHoldsADisplay() && (!virtualDisplayHasPresetSize() || otherDisplays) {
+                    handleDisplayConfigurationChange()
+                }
                 if arrangementRestorePending { scheduleArrangementRestore() }
             }
         }
@@ -1193,8 +1243,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Case 1b: Orphaned virtual display exists (monitor gone, but isActive is false)
-        // This can happen if mirror failed or app state got out of sync
-        if !isActive && realMonitor == nil && hasOrphanedVirtualDisplay() {
+        // This can happen if mirror failed or app state got out of sync. When a restart did
+        // not remove it, the next one does not either, and the app must not go on with that.
+        let orphan = hasOrphanedVirtualDisplay()
+        if !orphan { orphanStays = false }
+        if !isActive && realMonitor == nil && orphan && !orphanStays {
             debugLog(">>> Periodic check: Orphaned virtual display detected - confirming before cleanup")
             scheduleDisconnectConfirmation()
             return
@@ -1209,9 +1262,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 debugLog(">>> Periodic check: Monitor reconnected - auto-applying \(lastPreset)")
-                wasDisconnected = false
-                UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
-                restorePreset(lastPreset)
+                restorePreset(lastPreset, wasAway: stopWaitingForMonitor())
             }
         }
     }
@@ -1266,23 +1317,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        guard findRealPhysicalMonitor(verbose: attempt == 1) != nil else {
+        // Another monitor can be there first, and the saved one still needs some seconds.
+        guard findRealPhysicalMonitor(verbose: attempt == 1) != nil, connectedMonitorMatchesSavedPreset() else {
             endMirrorOnOtherDisplays()
             if attempt < 5 {
-                debugLog("Wake: external monitor not enumerated yet (attempt \(attempt)/5), retrying in 2s")
+                debugLog("Wake: the monitor is not enumerated yet (attempt \(attempt)/5), retrying in 2s")
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                     self?.assessDisplayStateAfterWake(preset: preset, attempt: attempt + 1, generation: generation)
                 }
             } else {
-                debugLog("Wake: no external monitor after \(attempt) attempts, leaving restore to reconnect handling")
+                debugLog("Wake: the monitor is not there after \(attempt) attempts, leaving restore to reconnect handling")
                 waitForMonitor()
             }
-            return
-        }
-
-        if !connectedMonitorMatchesSavedPreset() {
-            debugLog("Wake: connected monitor doesn't match saved preset — skipping restore")
-            waitForMonitor()
             return
         }
 
@@ -1332,18 +1378,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The monitor is there without its preset, because the setups failed or Auto-Apply was off. When it is
     /// away for longer than a dropout, its return is a new connection, and the app tries again. A failed setup
     /// can also be the reason that the monitor goes away, so the app counts at most three new connections.
-    func lookForNewConnection() {
+    /// The 30-second look does not know when a monitor came back, so there it counts only while it is away.
+    func lookForNewConnection(atDisplayChange: Bool = false) {
         guard needsNewConnection, newConnections < 3, UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey) else { return }
+        let isThere = !screensAsleep && connectedMonitorMatchesSavedPreset()
         if screensAsleep {
             monitorMissingSince = nil   // a dark monitor can leave the display list
-        } else if let since = monitorMissingSince, Date().timeIntervalSince(since) >= 12 {
+        } else if let since = monitorMissingSince, Date().timeIntervalSince(since) >= 12, atDisplayChange || !isThere {
             let count = newConnections + 1
             debugLog("The monitor without its preset was disconnected, waiting for a new connection (\(count)/3)")
             waitForMonitor()
             newConnections = count
-        } else if connectedMonitorMatchesSavedPreset() {
-            monitorMissingSince = nil
+        } else if isThere {
+            // The display change of its return can still be on its way. So the time stays until the next look.
+            seenBack = !atDisplayChange && !seenBack && (monitorMissingSince.map { Date().timeIntervalSince($0) >= 12 } ?? false)
+            if !seenBack { monitorMissingSince = nil }
         } else {
+            seenBack = false
             monitorMissingSince = monitorMissingSince ?? Date()
         }
     }
@@ -1422,7 +1473,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let manager = VirtualDisplayManager.shared()
         let rate = getDisplayRefreshRate(physical)
         logReturnedPanel(physical, rate: rate)
+        // A refusal can be a display change too, and macOS can report it inside this call.
+        // The look at that change can have put the mirror back then.
         let ok = manager.mirrorDisplay(currentVirtualID, toDisplay: physical, atRate: rate)
+            || CGDisplayMirrorsDisplay(physical) == currentVirtualID
         debugLog("Re-attach mirror result: \(ok)")
         attachTimes.append(now)
         if attachTimes.count == 5 { debugLog("5 attempts to attach the mirror in 20 s, making a pause") }
@@ -1607,6 +1661,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.arrangementRestorePending = true
             self.restoreArrangementWhenPanelModeIsOurs()
             self.lastArrangementKey = self.currentArrangementKey()
+            self.completeSavedMonitor()
+            self.noteOtherMonitors()
             self.isSettingUp = false
             debugLog("HiDPI setup and arrangement restore fully settled")
         }
@@ -1614,6 +1670,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func handleDisplayConfigurationChange() {
         debugLog("Display configuration changed, checking state...")
+        othersAtLastLook.formIntersection(displaysNextTo(currentVirtualID).map { $0.id })   // one that went away did not stay
 
         // Don't trigger cleanup during setup or pending restart
         if isSettingUp || isRestarting {
@@ -1635,6 +1692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             } else {
                 debugLog("Physical monitor still connected: \(realMonitor!)")
+                disconnectConfirmationPending = false   // the next dropout is a new one, and it gets the full time too
                 if streamFallbackPending && screensAsleep {
                     debugLog("Stream ended and the screens are asleep, the mirror waits for the wake")
                     return
@@ -1670,6 +1728,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     monitorWasAway = true
                     return
                 }
+                completeSavedMonitor()
                 let cameBack = monitorWasAway
                 monitorWasAway = false
                 let otherDisplays = displaysChangedToKnownSet()
@@ -1689,7 +1748,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Case 2: HiDPI is not active, check if monitor was reconnected
-        lookForNewConnection()
+        lookForNewConnection(atDisplayChange: true)
         let realMonitor = findRealPhysicalMonitor(verbose: true)
         if !isActive && realMonitor != nil && wasDisconnected {
             debugLog("External display reconnected")
@@ -1701,8 +1760,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
                 debugLog("Auto-applying last preset: \(lastPreset)")
-                wasDisconnected = false
-                UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+                let wasAway = stopWaitingForMonitor()
 
                 // Delay to let the display settle. Generation-guarded so a
                 // manual apply during the delay isn't clobbered by this
@@ -1713,12 +1771,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         debugLog("Reconnect restore superseded by newer action, skipping")
                         return
                     }
-                    self.restorePreset(lastPreset)
+                    guard UserDefaults.standard.bool(forKey: self.kAutoApplyOnConnectKey) else {
+                        debugLog("Auto-apply was switched off, no restore")
+                        return
+                    }
+                    self.restorePreset(lastPreset, wasAway: wasAway)
                 }
             } else {
                 debugLog("Auto-apply disabled or no saved preset")
-                wasDisconnected = false
-                UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+                stopWaitingForMonitor()
             }
         }
     }
@@ -1819,6 +1880,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         disconnectConfirmationPending = true
+        disconnectConfirmations += 1
         debugLog("Disconnect suspected — re-checking for \(3 * 4)s before tearing down")
         confirmDisconnect(attempt: 1)
     }
@@ -1841,8 +1903,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func confirmDisconnect(attempt: Int) {
+        let confirmation = disconnectConfirmations
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, confirmation == self.disconnectConfirmations else { return }
             if self.isSettingUp || self.isRestarting || self.screensAsleep {
                 self.disconnectConfirmationPending = false
                 return
@@ -1860,6 +1923,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 return
             }
+            // A display change saw it after the last check, so this is another dropout.
+            guard self.disconnectConfirmationPending else { return self.scheduleDisconnectConfirmation() }
             if attempt < 3 {
                 debugLog("Monitor still gone (check \(attempt)/3)")
                 self.confirmDisconnect(attempt: attempt + 1)
@@ -1886,9 +1951,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The preset is off, and another app holds a display or the screens are asleep: bring the
     /// preset back after that. An attempt in that time was no failure of this Mac, so it does
-    /// not count.
+    /// not count. The new connections stay counted.
     func restoreLater() {
+        let connections = newConnections
         waitForMonitor()
+        newConnections = connections
         presetWaits = true
         looksWithoutMonitor = 0
     }
@@ -1900,8 +1967,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               let preset = UserDefaults.standard.string(forKey: kLastPresetKey), !preset.isEmpty else { return false }
         if connectedMonitorMatchesSavedPreset() {
             looksWithoutMonitor = 0
-            stopWaitingForMonitor()
-            restorePreset(preset)
+            restorePreset(preset, wasAway: stopWaitingForMonitor())
             return true
         }
         // A dark monitor can leave the display list, and after a wake it needs some seconds.
@@ -2148,7 +2214,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return migrations[oldName] ?? oldName
     }
 
-    func restorePreset(_ presetName: String) {
+    /// `wasAway`: false when the app only tries again and the monitor did not go away.
+    func restorePreset(_ presetName: String, wasAway: Bool = true) {
         let migratedName = migratePresetName(presetName)
         let config: PresetConfig
 
@@ -2177,6 +2244,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if anotherAppHoldsADisplay() || (presetWaits && screensAsleep) {
             debugLog("Another app holds a display or the screens are asleep, no restore now")
             restoreLater()
+            // Only a monitor that went away is saved: after a crash, "Auto-Restore After Crash" decides.
+            if !wasAway { UserDefaults.standard.set(false, forKey: kWasDisconnectedKey) }
             return
         }
 
@@ -2260,6 +2329,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             disableHiDPISync()
         } else {
             // Disable HiDPI but preserve preset for auto-restore on next launch
+            noteDisconnect()
             disableHiDPIForDisconnect()
         }
 
@@ -2576,6 +2646,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return MonitorContext.isG9Panel(vendor: 0x4C2D, model: CGDisplayModelNumber(displayID), nativeWidth: width, nativeHeight: height)
     }
 
+    /// A G9, or another monitor with its shape.
+    func hasShapeOfG9(_ displayID: CGDirectDisplayID) -> Bool {
+        return isG9(displayID) || (nativePixelSize(displayID).map { MonitorContext.isShapeOfG9(width: Int($0.width), height: Int($0.height)) } ?? false)
+    }
+
     /// Panel and mirror state for the Monitor submenu, read when it opens.
     func monitorContext() -> MonitorContext {
         var context = MonitorContext()
@@ -2607,6 +2682,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gate = MonitorContext.gateIdentity(liveVendor: context.vendor, liveModel: context.model, mirrored: mirrored,
                                                savedVendor: savedVendor, savedModel: savedModel)
         context.isG9 = MonitorContext.isG9Panel(vendor: gate.vendor, model: gate.model, nativeWidth: width, nativeHeight: height)
+        context.hasShapeOfG9 = context.isG9 || MonitorContext.isShapeOfG9(width: width, height: height)
+        context.isWide = context.hasShapeOfG9 || (width >= 3840 && width >= 3 * height)
         context.gateVendor = gate.vendor
         context.gateModel = gate.model
 
@@ -2624,6 +2701,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !nativeRates.contains(Int(mode.refreshRate.rounded())) {
                 context.nativeWidth = mode.pixelWidth
                 context.nativeHeight = mode.pixelHeight
+            }
+            // The native size can be missing for a moment, and the monitor still has its shape.
+            if width == 0 && MonitorContext.isShapeOfG9(width: mode.pixelWidth, height: mode.pixelHeight) {
+                context.hasShapeOfG9 = true
+                context.isWide = true
             }
         }
         return context
@@ -2658,6 +2740,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !current && savedPresetIsOff() {
             if connectedMonitorMatchesSavedPreset() {
                 forgetFailedSetups()
+                stopWaitingForMonitor()
                 needsNewConnection = true
                 monitorMissingSince = nil
             } else {
@@ -2772,6 +2855,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               displays: displaysNextTo(currentVirtualID).map { $0.key })
     }
 
+    /// macOS cannot name a display at this moment, for example just before it goes away. So the set is not known.
+    func displaysWithoutIdentity() -> Set<CGDirectDisplayID> {
+        var list = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(32, &list, &count)
+        return Set(list.prefix(Int(count)).filter { CGDisplayVendorNumber($0) == 0x756E6B6E })
+    }
+
     func savedArrangements() -> [String: [String: [String: Int]]] {
         return UserDefaults.standard.dictionary(forKey: kSavedDisplayArrangementsKey) as? [String: [String: [String: Int]]] ?? [:]
     }
@@ -2843,6 +2934,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
+        noteOtherMonitors()
         let anchorBounds = CGDisplayBounds(anchorID)
         let others = displaysNextTo(anchorID)
         // With no second display there is nothing to save.
@@ -2976,6 +3068,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return .failed
         }
 
+        noteOtherMonitors()
         let currentAnchorBounds = CGDisplayBounds(anchorID)
         let anchorSize = "\(Int(currentAnchorBounds.width))x\(Int(currentAnchorBounds.height))"
         let others = displaysNextTo(anchorID)
@@ -3111,6 +3204,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         for i in 0..<Int(displayCount) {
             let id = displayList[i]
+            // It follows its source. A place of its own takes it out of the mirror.
+            if CGDisplayMirrorsDisplay(id) != kCGNullDirectDisplay { continue }
             let bounds = CGDisplayBounds(id)
             let newX = Int32(bounds.origin.x - targetOrigin.x)
             let newY = Int32(bounds.origin.y - targetOrigin.y)
@@ -3240,12 +3335,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyPickedPreset(config, name: "custom-\(config.logicalWidth)x\(config.logicalHeight)")
     }
 
-    /// The user picked a preset, and the app restarts to apply it. A flag from an
-    /// earlier disconnect would make the new start wait for a display change. When
-    /// the monitor is not there, the new start sets the flag again.
-    func stopWaitingForMonitor() {
+    /// A preset comes now, or none has to. A flag from an earlier disconnect would make the
+    /// next start of the app wait for a display change. When the monitor is not there, that
+    /// start sets the flag again. False when the monitor was not away.
+    @discardableResult
+    func stopWaitingForMonitor() -> Bool {
+        let wasAway = UserDefaults.standard.bool(forKey: kWasDisconnectedKey)
         wasDisconnected = false
         UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
+        return wasAway
     }
 
     @objc func applyPreset(_ sender: NSMenuItem) {
@@ -3262,16 +3360,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applyPickedPreset(_ config: PresetConfig, name presetName: String) {
         forgetFailedSetups()
         presetWaits = false
-        takeTheG9(for: config)
+        // The monitor that was saved before the choice. The user can choose again while a setup runs, and
+        // that setup can have saved a monitor already.
+        let before = isSettingUp && savedBeforeChoice?.generation == setupGeneration ? savedBeforeChoice?.monitor : savedMonitor()
+        takeTheG9(for: config, savedBefore: before)
         // The preset is for the monitor that is there now, also when another one is saved. But a saved
-        // G9 can be in a dropout, and then a preset with its shape waits for it.
-        let waitsForG9 = config.hasShapeOfG9 && !monitorContext().hasShapeOfG9
+        // G9 can be in a dropout, and then a preset with its shape waits for it. The menu has no other
+        // preset for a monitor with 3840x1200, so that one does not wait.
+        let waitsForG9 = config.hasShapeOfG9 && !monitorContext().isWide
             && UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey) == 0x4C2D
-        let picked = waitsForG9 ? nil : findExternalDisplay().map(monitorIdentity)
+        let pickedDisplay = waitsForG9 ? nil : findExternalDisplay()
+        var picked = pickedDisplay.map(monitorIdentity)
+        let pickedSize = pickedDisplay.flatMap(nativePixelSize)
+        if let display = pickedDisplay, let monitor = picked { noteOtherMonitors(than: monitor, size: pickedSize, nextTo: display) }
         // After a restart or a crash the app knows only the saved monitor. With a preset on, that is the one in use.
         let restarts = isActive || hasOrphanedVirtualDisplay()
-        let nothingSaved = UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) == nil
-        if let picked = picked, nothingSaved || (restarts && !isActive) { saveMonitorFingerprint(picked) }
+        if let picked = picked, savedMonitor() == nil || (restarts && !isActive) { saveMonitorFingerprint(picked, size: pickedSize) }
 
         // If a virtual display is already active, restart the app to switch. That removes
         // the old display in every case, also one of an earlier process, and
@@ -3295,6 +3399,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isSettingUp = true
         setupGeneration += 1
         let generation = setupGeneration
+        savedBeforeChoice = (generation, before)
 
         // Show status window
         StatusWindowController.shared.show(message: "Preparing display configuration...")
@@ -3308,16 +3413,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self = self else { return }
             if generation == self.setupGeneration {
+                // macOS can read the identity of the monitor some moments after the choice. What was
+                // known at the choice stays: another monitor can have the display ID now.
+                if let display = pickedDisplay, let first = picked, !self.isComplete(first),
+                   !MonitorContext.vendorIsUnreadable(CGDisplayVendorNumber(display)), self.canBeTheSame(first, self.monitorIdentity(display)) {
+                    picked = self.together(first, self.monitorIdentity(display))
+                }
                 // Without the saved monitor, the preset is for the one that was there at the choice.
                 // When that one went away since then, another one must not get the preset. When none
                 // was there, a G9 that came since then gets a preset with its shape.
                 if !self.connectedMonitorMatchesSavedPreset() {
-                    if let picked = picked { self.saveMonitorFingerprint(picked) } else { self.takeTheG9(for: config) }
+                    if let picked = picked { self.saveMonitorFingerprint(picked, size: pickedSize) } else { self.takeTheG9(for: config, savedBefore: before) }
                     let monitor = self.monitorContext()
-                    if picked == nil && config.hasShapeOfG9 && monitor.hasShapeOfG9 { self.saveMonitorFingerprint(self.monitorIdentity(monitor.displayID)) }
+                    if picked == nil && config.hasShapeOfG9 && monitor.hasShapeOfG9 { self.saveMonitor(monitor.displayID) }
                 }
                 // A monitor that went away since the choice keeps its preset.
-                if self.connectedMonitorMatchesSavedPreset() { self.takeTheG9(for: config) }
+                if self.connectedMonitorMatchesSavedPreset() { self.takeTheG9(for: config, savedBefore: before) }
             }
             autoreleasepool {
                 self.createVirtualDisplayAsync(config: config, generation: generation)
@@ -3328,24 +3439,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The user picked a preset with the shape of a G9 (32:9). When a G9 is there and the setup
     /// would take another monitor, the G9 is the monitor of the preset from now on. Versions
     /// before 1.3.2 could save the other one, for example when the G9 dropped out during a setup.
-    func takeTheG9(for config: PresetConfig) {
+    func takeTheG9(for config: PresetConfig, savedBefore: MonitorIdentity?) {
         guard config.hasShapeOfG9 else { return }
         // The monitor in use, or the one that the setup would take. The one in use can be out of the
         // display list, in the mirror or in a dropout. The context then has what the setup read.
         // Another maker can have a monitor of this shape too. It keeps the preset when it has it, or
-        // when it is the saved one. If not, a G9 comes first.
+        // when it was the saved one before the choice. If not, a G9 comes first.
         let monitor = monitorContext()
-        if monitor.isG9 || (monitor.hasShapeOfG9 && (isActive || displayMatchesSavedFingerprint(monitor.displayID))) { return }
+        if monitor.isG9 { return }
+        if monitor.hasShapeOfG9 && (isActive || (savedBefore.map { matches($0, monitor.displayID) } ?? false)) { return }
         var list = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
         CGGetOnlineDisplayList(32, &list, &count)
         // "unkn": macOS has not read the identity yet, so the app cannot save that one.
         let there = list.prefix(Int(count)).filter { !isOurVirtualDisplay($0) && CGDisplayVendorNumber($0) != 0x756E6B6E }
-        guard let wide = there.first(where: isG9) ?? (monitor.hasShapeOfG9 ? nil : there.first(where: { display in
-            nativePixelSize(display).map { MonitorContext.isShapeOfG9(width: Int($0.width), height: Int($0.height)) } ?? false
-        })) else { return }
+            .sorted { CGDisplayScreenSize($0).width > CGDisplayScreenSize($1).width }
+        guard let wide = there.first(where: isG9) ?? (monitor.hasShapeOfG9 ? nil : there.first(where: hasShapeOfG9)) else { return }
         debugLog("A preset with the shape of a G9: it goes to display \(wide)")
-        saveMonitorFingerprint(monitorIdentity(wide))
+        saveMonitor(wide)
     }
 
     // Disable HiDPI when user explicitly requests it - clears preset (no auto-restore)
@@ -3556,9 +3667,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ? "An app in full screen blocks this change. Choose the preset again when it ends."
                 : "The monitor does not offer \(label)")
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-            StatusWindowController.shared.hide()
-        }
+        StatusWindowController.shared.hide(after: 2.5)
         rebuildMenu()
     }
 
@@ -3576,20 +3685,30 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// configuration has settled. Seen with a virtual display whose pixels
     /// equal the panel's: the panel is left at its native grid at 1x, which on
     /// a dual 4K panel is unreadably small. Tear down, put the panel back in
-    /// its default HiDPI mode and say so. No retry: this does not fix itself.
-    func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int, secondLook: Bool = false) {
-        // A monitor that has left cannot mirror. The code for a dropout has it then.
-        guard generation == setupGeneration, isActive, currentVirtualID == virtualID,
-              displayIsOnline(externalID), CGDisplayMirrorsDisplay(externalID) != virtualID else { return }
-        if anotherAppHoldsADisplay() {
-            debugLog("Another app holds a display, the mirror waits for it")
+    /// its default HiDPI mode and say so. One more attempt comes first, because
+    /// another app can end the mirror too, and the preset must not go for that.
+    func handleDroppedMirror(externalID: CGDirectDisplayID, virtualID: CGDirectDisplayID, config: PresetConfig, generation: Int, look: Int = 1) {
+        guard generation == setupGeneration, isActive, currentVirtualID == virtualID, targetExternalDisplayID == externalID,
+              CGDisplayMirrorsDisplay(externalID) != virtualID, !isAnotherMonitor(externalID) else { return }
+        // A monitor that has left, or that macOS cannot name ("unkn"), cannot mirror. Nor can one in a sleep or a
+        // game. So this end says nothing about the preset, and it stays. The looks each 30 s put the mirror back.
+        let isAway = !displayIsOnline(externalID) || CGDisplayVendorNumber(externalID) == 0x756E6B6E
+        if isAway || anotherAppHoldsADisplay() || screensAsleep {
+            debugLog("The monitor is away, the screens are asleep or another app holds a display. The mirror waits")
             monitorWasAway = true
             return
         }
-        if !secondLook {
-            // When a game ends, macOS needs a moment to put the mirror back (measured: up to 0.4 s).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation, secondLook: true)
+        let accepted = look >= 2 && ensureMirrorIntact()
+        if accepted && CGDisplayMirrorsDisplay(externalID) != virtualID {
+            debugLog("macOS accepts the mirror and nothing changes: another app keeps the monitor, for example for a slide show")
+            monitorWasAway = true
+            return
+        }
+        if look < 3 || (accepted && look < 5) {
+            // When a game ends, macOS needs a moment to put the mirror back (measured: up to 0.4 s). And a mirror
+            // that does not hold is gone after a second. One that the third look puts back gets time to show that too.
+            DispatchQueue.main.asyncAfter(deadline: .now() + (look == 1 ? 1 : 2)) { [weak self] in
+                self?.handleDroppedMirror(externalID: externalID, virtualID: virtualID, config: config, generation: generation, look: look + 1)
             }
             return
         }
@@ -3616,9 +3735,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let tail = restored ? "Display restored." : "Choose a resolution in System Settings > Displays."
         StatusWindowController.shared.show(message: "\(config.logicalWidth)×\(config.logicalHeight) did not hold on this Mac. \(tail)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            StatusWindowController.shared.hide()
-        }
+        StatusWindowController.shared.hide(after: 4)
         rebuildMenu()
     }
 
@@ -3640,24 +3757,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         StatusWindowController.shared.updateStatus("Detecting external display...")
 
         // The monitor can go away just before this, and another one must not get its preset.
-        guard connectedMonitorMatchesSavedPreset(), let externalID = findExternalDisplay() else {
+        guard connectedMonitorMatchesSavedPreset(), let externalID = findExternalDisplay(),
+              savedMonitor() == nil || displayMatchesSavedFingerprint(externalID) else {
             debugLog("The monitor of the preset is not there")
             removeDisplayOfReplacedSetup()
             isSettingUp = false  // Clear setup flag so reconnect detection works
+            if screensAsleep || anotherAppHoldsADisplay() { restoreLater() }   // with Auto-Apply off too
             let waits = UserDefaults.standard.bool(forKey: kAutoApplyOnConnectKey)
             wasDisconnected = waits  // The preset is saved, so the app waits for the monitor
             UserDefaults.standard.set(waits, forKey: kWasDisconnectedKey)
             let monitor = UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) == nil ? "a monitor" : "the saved monitor"
             StatusWindowController.shared.updateStatus(waits || presetWaits ? "Waiting for \(monitor)..." : "Could not find \(monitor)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                StatusWindowController.shared.hide()
-            }
+            StatusWindowController.shared.hide(after: 2)
             rebuildMenu()
             return
         }
         debugLog("Using external display: \(externalID)")
         // It can go away before the setup is complete, and then the app waits for this one.
-        if UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) == nil { saveMonitorFingerprint(monitorIdentity(externalID)) }
+        if UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) == nil { saveMonitor(externalID) }
         let nativeSize = logPanelModeSummary(externalID)
 
         // A preset the panel can show by itself needs no virtual display. That
@@ -3701,6 +3818,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         debugLog("Created virtual display: \(virtualID)")
         currentVirtualID = virtualID
+        orphanStays = false   // this one goes away with the app
         virtualDisplayConfig = config
         virtualModeFixTimes = []
         mirroredPanelHasVirtualSize = false
@@ -3730,7 +3848,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let manager = VirtualDisplayManager.shared()
         // The link can re-enumerate while the virtual display initializes.
         guard panelStillMatches(externalID, source: virtualID, rate: refreshRate, nativeSize: nativeSize) else {
-            debugLog("Panel \(externalID) went offline or changed native size or refresh rate before mirroring")
+            debugLog("Panel \(externalID) went offline, is another monitor or changed native size or refresh rate before mirroring")
             debugLog("Mirror result: false")
             finishSetup(success: false, virtualID: virtualID, externalID: externalID, config: config, pinRate: refreshRate)
             return
@@ -3754,7 +3872,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         success = manager.mirrorDisplay(virtualID, toDisplay: externalID, atRate: pinRate)
                         debugLog("Stream not available, mirror result: \(success)")
                     } else {
-                        debugLog("Stream not available, and panel \(externalID) went offline or changed native size or refresh rate")
+                        debugLog("Stream not available, and panel \(externalID) went offline, is another monitor or changed native size or refresh rate")
                     }
                 }
                 self.finishSetup(success: success, virtualID: virtualID, externalID: externalID, config: config, pinRate: pinRate)
@@ -3776,8 +3894,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // virtual display is that case, not a changed panel.
             return CGDisplayMirrorsDisplay(externalID) == virtualID
         }
-        return nativePixelSize(externalID) == nativeSize
+        return !isAnotherMonitor(externalID) && nativePixelSize(externalID) == nativeSize
             && abs(getDisplayRefreshRate(externalID) - rate) <= 0.5
+    }
+
+    /// Another monitor can have the display ID of the one that went away. But macOS can also have
+    /// read the identity of the same one, or a part of it, only since the choice of the preset.
+    func isAnotherMonitor(_ displayID: CGDirectDisplayID) -> Bool {
+        guard let saved = savedMonitor(), !MonitorContext.vendorIsUnreadable(CGDisplayVendorNumber(displayID)),
+              !displayMatchesSavedFingerprint(displayID) else { return false }
+        let now = monitorIdentity(displayID)
+        // Without a serial number, the same monitor can have another product ID now.
+        if saved.serial == 0 && saved.vendor == now.vendor { return false }
+        return !canBeTheSame(saved, now)
     }
 
     /// Bookkeeping after the virtual display is on the panel (mirror or stream), or after that failed.
@@ -3789,11 +3918,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             isActive = true
             currentPresetName = "\(config.logicalWidth)x\(config.logicalHeight)"
             targetExternalDisplayID = externalID  // Track target for disconnect detection
+            displayOfSetup = externalID
             forgetFailedSetups()
             presetWaits = false
             wasDisconnected = false  // The preset is on, nothing waits for a monitor
             UserDefaults.standard.set(false, forKey: kWasDisconnectedKey)
-            saveMonitorFingerprint(monitorIdentity(externalID))
+            // Not readable at this moment: the saved one was right at the start of the setup.
+            if identityIsReadable(externalID) {
+                saveMonitorFingerprint(monitorIdentity(externalID))
+            }
+            if boundPanelNativeWidth > 0 {
+                UserDefaults.standard.set("\(boundPanelNativeWidth)x\(boundPanelNativeHeight)", forKey: kBoundMonitorPixelsKey)
+            }
+            noteOtherMonitors()
             if !streamActive { scheduleAdaptiveSyncRepin(target: externalID, rate: pinRate) }
             StatusWindowController.shared.updateStatus("HiDPI enabled: \(config.logicalWidth)x\(config.logicalHeight)")
             debugLog(">>> HiDPI setup complete, monitoring for disconnect")
@@ -3817,7 +3954,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             isSettingUp = false
             debugLog("Mirror failed, cleaning up...")
             let refusedForOtherApp = anotherAppHoldsADisplay()   // it can hold the virtual display, which goes away now
-            let monitorWentAway = !displayIsOnline(externalID)
+            // "unkn", or no vendor any more: macOS cannot read the monitor now.
+            let vendor = CGDisplayVendorNumber(externalID)
+            let monitorWentAway = !displayIsOnline(externalID) || vendor == 0x756E6B6E || (vendor == 0 && savedMonitor()?.vendor != 0)
             stopStream(restorePanel: true)   // undo the stream arrangement, if one was made
             manager.destroyVirtualDisplay(virtualID)
             currentVirtualID = 0
@@ -3835,11 +3974,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 debugLog(refusedForOtherApp ? "Another app holds a display, the preset waits for it" : "The screens are asleep, the preset waits for the wake")
                 StatusWindowController.shared.updateStatus(refusedForOtherApp ? "Waiting for an app in full screen..." : "Waiting for display...")
                 restoreLater()
+                if !monitorWentAway { UserDefaults.standard.set(false, forKey: kWasDisconnectedKey) }   // as below
             } else if attempt < limit && (autoApply || presetWaits) {
                 // Allow retry — set wasDisconnected so periodic check will auto-apply. A preset that
                 // waited for another app or for the wake needs no mark: the next look tries it again.
+                // Only a missing monitor is saved: after a crash, "Auto-Restore After Crash" decides.
                 wasDisconnected = autoApply
-                UserDefaults.standard.set(autoApply, forKey: kWasDisconnectedKey)
+                UserDefaults.standard.set(autoApply && monitorWentAway, forKey: kWasDisconnectedKey)
                 debugLog("\(reason) \(attempt)/\(limit), will retry when monitor is ready")
                 StatusWindowController.shared.updateStatus(monitorWentAway ? "Waiting for display..." : "Setup failed, trying again...")
             } else {
@@ -3854,9 +3995,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Hide status window after a short delay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            StatusWindowController.shared.hide()
-        }
+        StatusWindowController.shared.hide(after: 1.5)
 
         rebuildMenu()
     }
@@ -4238,9 +4377,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         rebuildMenu()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            StatusWindowController.shared.hide()
-        }
+        StatusWindowController.shared.hide(after: 2)
     }
 
     func findExternalDisplay() -> CGDirectDisplayID? {
@@ -4249,6 +4386,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CGGetOnlineDisplayList(32, &displayList, &displayCount)
 
         debugLog("findExternalDisplay: found \(displayCount) displays, currentVirtualID=\(currentVirtualID)")
+
+        // Same offline-mirror rule as in findRealPhysicalMonitor: the active
+        // hardware-mirror target is offline (not enumerated) but still ours.
+        // This occurs on non-Adaptive Sync panels too, so don't gate on it. It comes
+        // first, because another monitor that matches too must not get the mirror as well.
+        let targetIsInMirror = currentVirtualID != 0 && targetExternalDisplayID != 0
+            && CGDisplayMirrorsDisplay(targetExternalDisplayID) == currentVirtualID
+        if targetIsInMirror && !displayIsOnline(targetExternalDisplayID) {
+            debugLog("  -> Mirror target \(targetExternalDisplayID) offline but mirror intact — using it")
+            return targetExternalDisplayID
+        }
 
         // Collect candidate displays with their physical sizes
         var candidates: [(id: CGDirectDisplayID, size: CGSize)] = []
@@ -4281,13 +4429,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // With multiple externals, prefer the monitor the saved preset was
         // applied to — otherwise the fingerprint check can pass on one display
         // while setup mirrors a different one. Two displays can match: a G9 on two
-        // cables, or two monitors of one model. Stay on the one in use then, or
-        // take the one with the same product ID and serial number.
-        let matching = candidates.filter { displayMatchesSavedFingerprint($0.id) }
-        if let bound = matching.first(where: { isActive && $0.id == targetExternalDisplayID })
-            ?? matching.first(where: { displayIsExactlyTheSavedOne($0.id) }) ?? matching.first {
-            debugLog("  -> Selected external display: \(bound.id) (matches saved monitor fingerprint)")
-            return bound.id
+        // cables, or two monitors of one model. Stay on the one in use then, or take the one
+        // with the same product ID and serial number. The next ones are the saved monitor on
+        // another cable, another monitor of the same model, and one that only has the same
+        // serial number: some makers give each monitor the same one.
+        let matching = candidates.map { $0.id }.filter { displayMatchesSavedFingerprint($0) }
+        if let bound = matching.first(where: { isActive && $0 == targetExternalDisplayID })
+            ?? matching.first(where: { displayIsExactlyTheSavedOne($0) })
+            ?? matching.first(where: { isSavedMonitorOnAnotherCable($0) })
+            ?? matching.first(where: { Int(CGDisplayModelNumber($0)) == savedMonitor()?.model }) ?? matching.first {
+            debugLog("  -> Selected external display: \(bound) (matches saved monitor fingerprint)")
+            return bound
         }
 
         if let best = candidates.first(where: { canHoldMirror($0.id) }) {
@@ -4295,29 +4447,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return best.id
         }
 
-        // Same offline-mirror fallback as findRealPhysicalMonitor: the active
-        // hardware-mirror target is offline (not enumerated) but still ours.
-        // This occurs on non-Adaptive Sync panels too, so don't gate on it.
-        if currentVirtualID != 0 && targetExternalDisplayID != 0 &&
-           CGDisplayMirrorsDisplay(targetExternalDisplayID) == currentVirtualID {
-            debugLog("  -> Mirror target \(targetExternalDisplayID) offline but mirror intact — using it")
-            return targetExternalDisplayID
-        }
+        // macOS cannot name it at this moment, but it is in the mirror.
+        if targetIsInMirror { return targetExternalDisplayID }
 
         debugLog("  -> No external display found")
         return nil
     }
 
-    func monitorIdentity(_ displayID: CGDirectDisplayID) -> (vendor: Int, model: Int, serial: Int) {
+    func monitorIdentity(_ displayID: CGDirectDisplayID) -> MonitorIdentity {
         return (Int(CGDisplayVendorNumber(displayID)), Int(CGDisplayModelNumber(displayID)), Int(CGDisplaySerialNumber(displayID)))
     }
 
-    func saveMonitorFingerprint(_ monitor: (vendor: Int, model: Int, serial: Int)) {
+    /// False if macOS has no vendor or no product ID for the display, for example just after its connection.
+    func identityIsReadable(_ displayID: CGDirectDisplayID) -> Bool {
+        return !MonitorContext.vendorIsUnreadable(CGDisplayVendorNumber(displayID)) && CGDisplayModelNumber(displayID) != 0
+    }
+
+    func saveMonitor(_ displayID: CGDirectDisplayID) {
+        saveMonitorFingerprint(monitorIdentity(displayID), size: nativePixelSize(displayID))
+    }
+
+    func saveMonitorFingerprint(_ monitor: MonitorIdentity, size: CGSize? = nil) {
         // "unkn": macOS has not read the identity yet. 0xFFFFFFFF: the display is out of the list.
         if monitor.vendor == 0x756E6B6E || monitor.vendor == 0xFFFFFFFF { return }
         UserDefaults.standard.set(monitor.vendor, forKey: kBoundMonitorVendorKey)
         UserDefaults.standard.set(monitor.model, forKey: kBoundMonitorModelKey)
         UserDefaults.standard.set(monitor.serial, forKey: kBoundMonitorSerialKey)
+        UserDefaults.standard.set(size.map { "\(Int($0.width))x\(Int($0.height))" }, forKey: kBoundMonitorPixelsKey)
         debugLog("Saved monitor fingerprint: \(monitor.vendor)_\(monitor.model)_\(monitor.serial)")
     }
 
@@ -4327,34 +4483,124 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// (observed 29814 vs 29818 on the same panel), so model alone would
     /// wrongly block auto-restore. Serial is the stable identifier. On a link
     /// that gives no serial, the known product IDs of the G9 57 count as one.
-    /// Of two monitors of one model, the one that was next to the saved one is
-    /// another monitor.
+    /// A monitor that was there together with the saved one and has another serial is another monitor.
     func displayMatchesSavedFingerprint(_ displayID: CGDirectDisplayID) -> Bool {
-        guard UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil else { return false }
-        let savedVendor = UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey)
-        let savedModel = UserDefaults.standard.integer(forKey: kBoundMonitorModelKey)
-        let savedSerial = UserDefaults.standard.integer(forKey: kBoundMonitorSerialKey)
-
-        guard Int(CGDisplayVendorNumber(displayID)) == savedVendor else { return false }
-        let model = CGDisplayModelNumber(displayID)
-        let serial = Int(CGDisplaySerialNumber(displayID))
-        let otherSerial = savedSerial != 0 && serial != 0 && serial != savedSerial
-        if Int(model) == savedModel { return !(otherSerial && wasNextToTheMonitor(displayID)) }
-        if savedSerial != 0 && serial != 0 { return !otherSerial }
-        return savedVendor == 0x4C2D && MonitorContext.g9ProductIDs.contains(model)
-            && MonitorContext.g9ProductIDs.contains(UInt32(truncatingIfNeeded: savedModel))
+        guard let saved = savedMonitor() else { return false }
+        return matches(saved, displayID)
     }
 
-    /// The keys of the saved arrangements name the displays next to the monitor.
+    func matches(_ saved: MonitorIdentity, _ displayID: CGDirectDisplayID) -> Bool {
+        guard Int(CGDisplayVendorNumber(displayID)) == saved.vendor else { return false }
+        let model = CGDisplayModelNumber(displayID), serial = Int(CGDisplaySerialNumber(displayID))
+        let otherSerial = saved.serial != 0 && serial != 0 && serial != saved.serial
+        if Int(model) == saved.model { return !(otherSerial && (wasSeenWith(saved, displayID) || wasNextToTheMonitor(displayID))) }
+        let savedIsG957 = saved.vendor == 0x4C2D && MonitorContext.g9ProductIDs.contains(UInt32(truncatingIfNeeded: saved.model))
+        if savedIsG957 && MonitorContext.g9ProductIDs.contains(model) { return !otherSerial }
+        // Another model with the same serial number is the monitor on another cable. Or it is another monitor: some
+        // makers give each one the same number. Two that were there at the same time have to have the same size.
+        guard saved.serial != 0, serial == saved.serial, !savedIsG957 || hasShapeOfG9(displayID) else { return false }
+        return !wasSeenWith(saved, displayID) || hasSizeOfSavedMonitor(displayID) != false
+    }
+
+    /// The monitor that the saved preset belongs to. nil: the preset is for each monitor.
+    func savedMonitor() -> MonitorIdentity? {
+        guard UserDefaults.standard.object(forKey: kBoundMonitorVendorKey) != nil else { return nil }
+        return (UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey), UserDefaults.standard.integer(forKey: kBoundMonitorModelKey),
+                UserDefaults.standard.integer(forKey: kBoundMonitorSerialKey))
+    }
+
+    func isComplete(_ monitor: MonitorIdentity) -> Bool {
+        return monitor.vendor != 0 && monitor.model != 0
+    }
+
+    /// Two readings of one display, some seconds apart: no value that is known in both is different.
+    func canBeTheSame(_ first: MonitorIdentity, _ now: MonitorIdentity) -> Bool {
+        return (first.vendor == 0 || now.vendor == 0 || first.vendor == now.vendor)
+            && (first.model == 0 || now.model == 0 || first.model == now.model)
+            && (first.serial == 0 || now.serial == 0 || first.serial == now.serial)
+    }
+
+    /// What two such readings know together.
+    func together(_ first: MonitorIdentity, _ now: MonitorIdentity) -> MonitorIdentity {
+        return (now.vendor == 0 ? first.vendor : now.vendor, now.model == 0 ? first.model : now.model, now.serial == 0 ? first.serial : now.serial)
+    }
+
+    /// macOS can read the identity of the monitor, or a part of it, only after the setup. The app needs it at the next
+    /// connection. Another monitor of the same model can have the mirror since then, and its serial number is not the right one.
+    func completeSavedMonitor() {
+        guard targetExternalDisplayID == displayOfSetup, let saved = savedMonitor(), identityIsReadable(displayOfSetup) else { return }
+        let now = monitorIdentity(targetExternalDisplayID)
+        guard canBeTheSame(saved, now), together(saved, now) != saved else { return }
+        let size = UserDefaults.standard.string(forKey: kBoundMonitorPixelsKey)
+        saveMonitorFingerprint(together(saved, now))
+        UserDefaults.standard.set(size, forKey: kBoundMonitorPixelsKey)
+    }
+
+    /// nil: macOS had no list of the modes, or the setup was with a version before 1.3.2.
+    func sizeOfSavedMonitor() -> CGSize? {
+        let size = UserDefaults.standard.string(forKey: kBoundMonitorPixelsKey)?.components(separatedBy: "x").compactMap { Int($0) } ?? []
+        return size.count == 2 ? CGSize(width: size[0], height: size[1]) : nil
+    }
+
+    /// nil when no size is saved.
+    func hasSizeOfSavedMonitor(_ displayID: CGDirectDisplayID) -> Bool? {
+        return sizeOfSavedMonitor().map { nativePixelSize(displayID) == $0 }
+    }
+
+    /// The same serial number, and the same size or the shape of a G9.
+    func isSavedMonitorOnAnotherCable(_ displayID: CGDirectDisplayID) -> Bool {
+        guard let saved = savedMonitor(), saved.serial != 0, Int(CGDisplaySerialNumber(displayID)) == saved.serial else { return false }
+        return MonitorContext.g9ProductIDs.contains(CGDisplayModelNumber(displayID)) || hasSizeOfSavedMonitor(displayID) == true
+            || bothHaveShapeOfG9(sizeOfSavedMonitor(), displayID)
+    }
+
+    /// A G9 can have another size on another cable, for example 3840x1080 and not 5120x1440.
+    func bothHaveShapeOfG9(_ size: CGSize?, _ displayID: CGDirectDisplayID) -> Bool {
+        return size.map { MonitorContext.isShapeOfG9(width: Int($0.width), height: Int($0.height)) } == true && hasShapeOfG9(displayID)
+    }
+
+    /// Notes which monitors of the same maker are there together with the one of the preset. They are other monitors, or it
+    /// is on two cables. With the same serial number, only another native size tells them apart. When the cable of a G9
+    /// changes, macOS can have both for a moment. So a second G9 with that number counts only when it stays for 30 seconds.
+    /// In a swap of two monitors, the first one is away already when the second one comes. Then nothing is noted.
+    func noteOtherMonitors(stayed: Set<CGDirectDisplayID> = []) {
+        let isThere = displayIsOnline(targetExternalDisplayID) || CGDisplayMirrorsDisplay(targetExternalDisplayID) == currentVirtualID
+        guard isActive, isThere, let saved = savedMonitor() else { return }
+        noteOtherMonitors(than: saved, size: sizeOfSavedMonitor(), nextTo: currentVirtualID, stayed: stayed)
+    }
+
+    func noteOtherMonitors(than monitor: MonitorIdentity, size: CGSize?, nextTo displayID: CGDirectDisplayID, stayed: Set<CGDirectDisplayID> = []) {
+        guard isComplete(monitor) else { return }
+        let others = displaysNextTo(displayID).filter {
+            let other = monitorIdentity($0.id)
+            guard other.vendor == monitor.vendor else { return false }
+            if other.serial != monitor.serial { return true }
+            guard let size = size, let itsSize = nativePixelSize($0.id), itsSize != size else { return false }
+            return stayed.contains($0.id) || !bothHaveShapeOfG9(size, $0.id)
+        }
+        let known = UserDefaults.standard.stringArray(forKey: kSeenTogetherKey) ?? []
+        let new = Set(others.map { pair(monitor, $0.key) }).subtracting(known)
+        if !new.isEmpty { UserDefaults.standard.set(known + new.sorted(), forKey: kSeenTogetherKey) }
+    }
+
+    /// The keys of the saved arrangements name the displays next to the monitor of the preset, also
+    /// those of versions before 1.3.2. That one can have been another monitor then, or on another cable.
     func wasNextToTheMonitor(_ displayID: CGDirectDisplayID) -> Bool {
         let fingerprint = displayFingerprint(displayID)
         return savedArrangements().keys.contains { $0.components(separatedBy: " ").dropFirst().contains(fingerprint) }
     }
 
+    func wasSeenWith(_ saved: MonitorIdentity, _ displayID: CGDirectDisplayID) -> Bool {
+        return UserDefaults.standard.stringArray(forKey: kSeenTogetherKey)?.contains(pair(saved, displayFingerprint(displayID))) ?? false
+    }
+
+    func pair(_ saved: MonitorIdentity, _ fingerprint: String) -> String {
+        return ["\(saved.vendor)_\(saved.model)_\(saved.serial)", fingerprint].sorted().joined(separator: " ")
+    }
+
     func displayIsExactlyTheSavedOne(_ displayID: CGDirectDisplayID) -> Bool {
-        return Int(CGDisplayVendorNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorVendorKey)
-            && Int(CGDisplayModelNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorModelKey)
-            && Int(CGDisplaySerialNumber(displayID)) == UserDefaults.standard.integer(forKey: kBoundMonitorSerialKey)
+        guard let saved = savedMonitor() else { return false }
+        return saved == monitorIdentity(displayID)
     }
 
     /// While a preset is active, only the monitor that it was applied to can hold

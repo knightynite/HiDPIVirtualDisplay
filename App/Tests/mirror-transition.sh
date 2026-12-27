@@ -15,6 +15,7 @@ struct StatusWindowController {
     static var status = ""
     func updateStatus(_ message: String) { Self.status = message }
     func hide() {}
+    func hide(after seconds: Double) { DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { self.hide() } }
 }
 struct UserDefaults {
     static let standard = Self()
@@ -59,13 +60,15 @@ func VDMNativePixelSize(_ id: UInt32, _ width: inout Int, _ height: inout Int) -
 // The display that the panel mirrors now. Hides the CoreGraphics function.
 var mirrorSource: UInt32 = 0
 func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { mirrorSource }
+var vendorNumber: UInt32 = 0x4C2D
+func CGDisplayVendorNumber(_ id: UInt32) -> UInt32 { vendorNumber }
 final class Setup {
-    var setupGeneration = 0, currentVirtualID: UInt32 = 0, targetExternalDisplayID: UInt32 = 0
+    var setupGeneration = 0, currentVirtualID: UInt32 = 0, targetExternalDisplayID: UInt32 = 0, displayOfSetup: UInt32 = 0
     var isActive = false, isRestarting = false, isSettingUp = false, wasDisconnected = false
-    var presetWaits = false, failedSetups = 0, setupDropouts = 0, needsNewConnection = false, monitorMissingSince: Date?
+    var disconnectConfirmationPending = false, orphanStays = false, presetWaits = false, failedSetups = 0, setupDropouts = 0, needsNewConnection = false, monitorMissingSince: Date?
     var currentPresetName = ""
     let kWasDisconnectedKey = "disconnected", maxMirrorRetries = 3, maxSetupDropouts = 6
-    let kBoundMonitorVendorKey = "vendor"
+    let kBoundMonitorVendorKey = "vendor", kBoundMonitorPixelsKey = "pixels"
     let kAutoApplyOnConnectKey = "auto", kLastPresetKey = "preset"
     func scheduleDisconnectConfirmation() {}
     func repinIfDeepMirrorFormed() {}
@@ -91,13 +94,25 @@ final class Setup {
     func hasOrphanedVirtualDisplay() -> Bool { false }
     var relaunchAllowed = false, relaunches = 0
     func relaunchApp(planned: Bool = true) { precondition(relaunchAllowed); relaunches += 1 }
-    func stopWaitingForMonitor() { wasDisconnected = false }
+    @discardableResult func stopWaitingForMonitor() -> Bool { defer { wasDisconnected = false }; return wasDisconnected }
     func saveCurrentPreset(_ name: String) {}
     func migratePresetName(_ name: String) -> String { name }
-    func monitorIdentity(_ id: UInt32) -> (vendor: Int, model: Int, serial: Int) { (1, 2, 3) }
-    func saveMonitorFingerprint(_ monitor: (vendor: Int, model: Int, serial: Int)) {}
+    typealias MonitorIdentity = (vendor: Int, model: Int, serial: Int)
+    var savedBeforeChoice: (generation: Int, monitor: MonitorIdentity?)?
+    func monitorIdentity(_ id: UInt32) -> MonitorIdentity { (1, 2, 3) }
+    func savedMonitor() -> MonitorIdentity? { (1, 2, 3) }
+    func isComplete(_ monitor: MonitorIdentity) -> Bool { true }
+    func canBeTheSame(_ first: MonitorIdentity, _ now: MonitorIdentity) -> Bool { true }
+    func together(_ first: MonitorIdentity, _ now: MonitorIdentity) -> MonitorIdentity { now }
+    func saveMonitorFingerprint(_ monitor: MonitorIdentity, size: CGSize? = nil) {}
+    func saveMonitor(_ displayID: CGDirectDisplayID) {}
+    func completeSavedMonitor() {}
+    func noteOtherMonitors() {}
+    func noteOtherMonitors(than monitor: MonitorIdentity, size: CGSize?, nextTo displayID: UInt32) {}
     func displayMatchesSavedFingerprint(_ id: UInt32) -> Bool { true }
-    func takeTheG9(for config: PresetConfig) {}
+    func isAnotherMonitor(_ id: UInt32) -> Bool { false }
+    func identityIsReadable(_ id: UInt32) -> Bool { true }
+    func takeTheG9(for config: PresetConfig, savedBefore: MonitorIdentity?) {}
     func monitorContext() -> MonitorContext { MonitorContext() }
     var repinned: Double?
     func scheduleAdaptiveSyncRepin(target: UInt32, rate: Double) { repinned = rate }
@@ -115,6 +130,8 @@ final class Setup {
     }
     func virtualDisplayHasPresetSize() -> Bool { true }
     func displaysChangedToKnownSet() -> Bool { false }
+    var othersAtLastLook: Set<UInt32> = []
+    func displaysNextTo(_ id: UInt32) -> [(id: UInt32, key: String)] { [] }
     // Panel modes, the virtual display mode check and the stream option.
     var virtualDisplayConfig: PresetConfig?
     var virtualModeFixTimes: [Date] = []
@@ -142,8 +159,8 @@ final class Setup {
     var monitorIsCaptured = false
     func anotherAppHoldsADisplay() -> Bool { monitorIsCaptured }
     func restoreLater() { waitForMonitor() }
-    func forgetFailedSetups() { setupDropouts = 0; needsNewConnection = false }   // the case "third failure" keeps its count
-    func lookForNewConnection() {}
+    func forgetFailedSetups() { failedSetups = 0; setupDropouts = 0; needsNewConnection = false }
+    func lookForNewConnection(atDisplayChange: Bool = false) {}
     func endMirrorOnOtherDisplays() {}
 SWIFT
 sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|applyPickedPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
@@ -154,17 +171,17 @@ cat <<'SWIFT'
 var failures = 0, checks = 0
 for wake in [true, false] {
     for change in ["stable", "offline", "rate", "grid", "manual", "fractional", "unknown", "lost size", "superseded",
-                   "deep mirror", "stream", "stream fallback", "stream fallback rate", "third failure"] {
+                   "deep mirror", "stream", "stream fallback", "stream fallback rate", "third failure", "no identity", "no vendor"] {
         checks += 1
         DispatchQueue.pending = []
         mirrorSource = 0
+        vendorNumber = 0x4C2D
         let manager = VirtualDisplayManager.shared()
         manager.pinned = nil
         manager.destroyed = nil
         UserDefaults.autoApply = change != "manual"
         let retries = UserDefaults.autoApply && change != "third failure"
         let app = Setup()
-        app.failedSetups = change == "third failure" ? 2 : 0
         if change == "unknown" { app.size = nil }
         app.stream = change.hasPrefix("stream")
         app.streamStarts = change == "stream"
@@ -172,8 +189,11 @@ for wake in [true, false] {
         if wake {
             app.assessDisplayStateAfterWake(preset: preset, attempt: 1, generation: 0)
         } else {
+            app.failedSetups = 2   // the choice starts the count again
             app.applyPreset(NSMenuItem(representedObject: preset))
         }
+        // Two setups after the choice or after the wake failed.
+        if change == "third failure" { app.failedSetups = 2 }
         DispatchQueue.advance()
         precondition(app.currentVirtualID == 42 && manager.created == 120)
         switch change {
@@ -182,6 +202,8 @@ for wake in [true, false] {
         case "offline": app.online = false
         case "rate", "manual", "third failure": app.rate = 60
         case "grid": app.size = CGSize(width: 5120, height: 1440)
+        // The monitor is gone, and a display without an identity is there: macOS gives 'unkn' or 0.
+        case "no identity", "no vendor": app.size = CGSize(width: 1920, height: 1080); vendorNumber = change == "no vendor" ? 0 : 0x756E6B6E
         case "superseded": app.setupGeneration += 1
         // The panel left the online list because it mirrors the new display already.
         // Its modes are unreadable in that state, so the size and the rate are too.
@@ -200,10 +222,15 @@ for wake in [true, false] {
             ok = manager.pinned == 120 && app.repinned == 120 && app.isActive && manager.destroyed == nil
         case "stream": ok = manager.pinned == nil && app.isActive && app.streamActive && manager.destroyed == nil
         case "superseded": ok = manager.pinned == nil && manager.destroyed == nil
-        default: ok = manager.pinned == nil && manager.destroyed == 42 && app.wasDisconnected == retries && !app.isSettingUp
+        default:
+            // A monitor that went away has a count of its own.
+            let wentAway = ["offline", "no identity", "no vendor"].contains(change)
+            ok = manager.pinned == nil && manager.destroyed == 42 && app.wasDisconnected == retries && !app.isSettingUp
+                && app.setupDropouts == (wentAway ? 1 : 0) && app.failedSetups == (wentAway ? 0 : change == "third failure" ? 3 : 1)
         }
         if ok && manager.destroyed != nil {
             app.online = true
+            vendorNumber = 0x4C2D
             app.size = CGSize(width: 7680, height: 2160)
             app.handleDisplayConfigurationChange()
             for _ in 0..<6 where !DispatchQueue.pending.isEmpty { DispatchQueue.advance() }

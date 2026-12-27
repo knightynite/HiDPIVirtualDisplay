@@ -36,9 +36,9 @@ run 3 "the app is back after 4 s" closed 4 - &
 run 4 "back after 1 s, and the user quits it 1 s later" closed 1 1 &
 run 5 "back after 2 s, and the user quits it 1.5 s later" closed 2 1.5 &
 run 6 "back at once, and the user quits it 3 s later" closed 0 3 &
-# Another user has the app open. The stand-in is logd, a process of macOS with another user.
-[ -n "$(pgrep -x logd)" ] && [ -z "$(pgrep -U "$(id -u)" -x logd)" ] || { echo "logd is no process of another user"; exit 1; }
-run 7 "only another user has the app open: the script opens the app" opened - - logd &
+# Another user has the app open. The stand-in is powerd, a process of macOS with another user.
+[ -n "$(pgrep -x powerd)" ] && [ -z "$(pgrep -U "$(id -u)" -x powerd)" ] || { echo "powerd is no process of another user"; exit 1; }
+run 7 "only another user has the app open: the script opens the app" opened - - powerd &
 wait
 cat "$tmp"/[1-7].txt | grep FAIL || true
 failures=$(cat "$tmp"/[1-7].txt | grep -c FAIL || true)

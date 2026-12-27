@@ -103,19 +103,21 @@ func check(_ name: String, _ passed: Bool) {
     if !passed { failures += 1; print("FAIL \(name)\n     messages: \(alerts.map { $0.title + ": " + $0.text })\n     log: \(log)") }
 }
 let fileName = "G9.Helper-v9.9.9.dmg", savedFile = downloads.appendingPathComponent(fileName)
+let secondFile = downloads.appendingPathComponent("G9.Helper-v9.9.9 2.dmg"), thirdFile = downloads.appendingPathComponent("G9.Helper-v9.9.9 3.dmg")
 func release(_ version: String, fileName: String = fileName) -> Reply {
     Reply(body: """
         {"tag_name":"v\(version)","name":"G9 Helper \(version)","html_url":"https://github.com/o/r/releases/tag/v\(version)",
          "assets":[{"name":"\(fileName)","browser_download_url":"https://github.com/o/r/releases/download/v\(version)/\(fileName)"}]}
         """.data(using: .utf8)!)
 }
+var keepFiles = false
 let errorPage = "{\"message\":\"Not Found\",\"documentation_url\":\"https://docs.github.com/\"}".data(using: .utf8)!
 /// One check for updates from the start to the last message. The version of this program is 0.0.0.
 /// The answer to a request can take seconds on a busy Mac. A check without an answer ends after 30 seconds.
 func run(_ api: Reply, file: Reply = Reply(), manual: Bool = true, olderFile: String? = nil) {
     (log, opened, alerts, lastEvent) = ([], [], [], "")
     UserDefaults.standard.values = [:]
-    try? FileManager.default.removeItem(at: savedFile)
+    if !keepFiles { for file in [savedFile, secondFile, thirdFile] { try? FileManager.default.removeItem(at: file) } }
     if let text = olderFile { try! text.write(to: savedFile, atomically: true, encoding: .utf8) }
     (releaseReply, fileReply) = (api, file)
     if manual { UpdateChecker.shared.checkForUpdatesManually() } else { UpdateChecker.shared.checkForUpdatesInBackground() }
@@ -177,9 +179,31 @@ userAnswers = { true }
 
 if CommandLine.arguments.count > 1 {
     let dmg = try! Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
-    run(release("9.9.9"), file: Reply(body: dmg), olderFile: "older")
+    run(release("9.9.9"), file: Reply(body: dmg))
     check("the DMG is saved and opened", alerts.count == 2 && alerts[1].title == "Update Downloaded"
           && opened.map { $0.lastPathComponent } == [fileName] && (try? Data(contentsOf: savedFile)) == dmg)
+    run(release("9.9.9"), file: Reply(body: dmg), olderFile: "older")
+    check("a file with this name is there: it stays, and the DMG gets a number", alerts.count == 2 && alerts[1].title == "Update Downloaded"
+          && opened.map { $0.lastPathComponent } == [secondFile.lastPathComponent] && (try? Data(contentsOf: secondFile)) == dmg
+          && (try? String(contentsOf: savedFile, encoding: .utf8)) == "older")
+    // A link to a file that is not there takes a name too.
+    keepFiles = true
+    try! FileManager.default.removeItem(at: secondFile)
+    try! FileManager.default.createSymbolicLink(at: secondFile, withDestinationURL: downloads.appendingPathComponent("gone.dmg"))
+    run(release("9.9.9"), file: Reply(body: dmg))
+    check("a file and a link to nothing are there: both stay", opened.map { $0.lastPathComponent } == [thirdFile.lastPathComponent]
+          && (try? Data(contentsOf: thirdFile)) == dmg && (try? FileManager.default.destinationOfSymbolicLink(atPath: secondFile.path)) != nil)
+    for file in [secondFile, thirdFile] { try! FileManager.default.removeItem(at: file) }
+    try! dmg.write(to: secondFile)
+    // Now both names are taken, and this one is a folder.
+    let inFolder = savedFile.appendingPathComponent("notes.txt")
+    try! FileManager.default.removeItem(at: savedFile)
+    try! FileManager.default.createDirectory(at: savedFile, withIntermediateDirectories: false)
+    try! "notes".write(to: inFolder, atomically: true, encoding: .utf8)
+    run(release("9.9.9"), file: Reply(body: dmg))
+    check("a folder with this name and a second file are there: both stay", opened.map { $0.lastPathComponent } == [thirdFile.lastPathComponent]
+          && (try? Data(contentsOf: thirdFile)) == dmg && (try? Data(contentsOf: secondFile)) == dmg && (try? String(contentsOf: inFolder, encoding: .utf8)) == "notes")
+    keepFiles = false
     var changed = dmg
     changed[changed.count / 2] ^= 1
     run(release("9.9.9"), file: Reply(body: changed))
@@ -187,6 +211,7 @@ if CommandLine.arguments.count > 1 {
           && opened.isEmpty && !FileManager.default.fileExists(atPath: savedFile.path))
 }
 print("\(failures) failures in \(checks) updater checks")
+if CommandLine.arguments.count == 1 { print("The checks that save and open an update did not run. They need a signed DMG as the argument.") }
 exit(failures == 0 ? 0 : 1)
 SWIFT
 } > "$work/main.swift"
