@@ -3,6 +3,7 @@
 # wake, and the places of the other displays. It does not touch a display or a setting of this Mac.
 #   Tests/displays.sh               all cases
 #   Tests/displays.sh "lid" -v      the cases whose names start with "lid", with the log
+#   Tests/displays.sh --as-measured     only the pattern that follows the logs of a Mac with a G9
 #   Tests/displays.sh --keep-released   as if macOS kept a released virtual display until the app
 #                                       ends. It does not (measured on macOS 27), so this may fail
 # APP_SOURCE can name another HiDPIDisplayApp.swift, for example the one of an older version.
@@ -12,16 +13,16 @@ source="${APP_SOURCE:-Sources/HiDPIDisplayApp.swift}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-functions="suppressArrangementSaving lookForWaitingMonitor screensDidWake periodicDisplayCheck handleWakeFromSleep
-assessDisplayStateAfterWake waitForMonitor displayIsOnline ensureMirrorIntact logReturnedPanel scheduleAdaptiveSyncRepin pollAdaptiveSyncRepin
+functions="suppressArrangementSaving lookForWaitingMonitor lookForNewConnection screensDidWake periodicDisplayCheck handleWakeFromSleep
+assessDisplayStateAfterWake waitForMonitor forgetFailedSetups displayIsOnline ensureMirrorIntact logReturnedPanel scheduleAdaptiveSyncRepin pollAdaptiveSyncRepin
 repinIfDeepMirrorFormed reassertPreferencesAfterSetup handleDisplayConfigurationChange findRealPhysicalMonitor handleDroppedMirror
-hasOrphanedVirtualDisplay scheduleDisconnectConfirmation endMirrorOnOtherDisplays confirmDisconnect anotherAppHoldsADisplay restoreAfterOtherApp lookForWaitingPreset waitsForOtherApp rebuildAfterFailedMirror cleanupAfterDisconnect disableHiDPIForDisconnect
+hasOrphanedVirtualDisplay scheduleDisconnectConfirmation endMirrorOnOtherDisplays confirmDisconnect anotherAppHoldsADisplay restoreLater lookForWaitingPreset waitsForOtherApp rebuildAfterFailedMirror cleanupAfterDisconnect disableHiDPIForDisconnect
 checkAndRestoreFromCrash migratePresetName restorePreset saveCurrentPreset clearSavedPreset cleanupStaleState
 applicationWillTerminate checkCurrentState applyHDRPreference displayFingerprint displaysNextTo arrangementKey
 currentArrangementKey savedArrangements displaysChangedToKnownSet saveCurrentDisplayArrangement scheduleSaveDisplayArrangement
 scheduleArrangementRestore monitorShowsVirtualDisplay virtualDisplayHasPresetSize restoreArrangementWhenPanelModeIsOurs
-restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset applyCustomConfig takeTheG9 isG9 monitorContext
-disableHiDPISync notchMenuBarWanted applyPanelOwnMode removeDisplayOfReplacedSetup createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay saveMonitorFingerprint
+restoreArrangementNow restoreDisplayArrangement setMainDisplay applyPrimaryDisplayPreference stopWaitingForMonitor applyPreset applyCustomConfig applyPickedPreset takeTheG9 isG9 monitorContext toggleAutoApply savedPresetIsOff
+disableHiDPISync notchMenuBarWanted applyPanelOwnMode removeDisplayOfReplacedSetup createVirtualDisplayAsync performMirror panelStillMatches finishSetup findExternalDisplay monitorIdentity saveMonitorFingerprint
 displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne canHoldMirror connectedMonitorMatchesSavedPreset disableHiDPIAction quitApp"
 
 {
@@ -34,7 +35,7 @@ displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne c
     echo "    func startOfRelaunch(planned: Bool) {"
     sed -n '/^    func relaunchApp(planned/,/^    }/ { /if planned {/p; }' "$source"
     echo "    }"
-    for name in $functions; do
+    for name in $functions ${APP_SOURCE:+restoreAfterOtherApp}; do     # and one that only 1.3.1 has
         code="$(sed -En "/^    (@objc |private )?func $name\(/,/^    }/ { s/@objc //; s/CGDisplayCopyDisplayMode\(/DisplayMode(/; p; }" "$source")"
         if [ -n "$code" ]; then echo "$code"
         elif [ -z "${APP_SOURCE:-}" ]; then echo "Function $name is not in $source" >&2; exit 1; fi
@@ -42,6 +43,7 @@ displayMatchesSavedFingerprint wasNextToTheMonitor displayIsExactlyTheSavedOne c
     echo "}"
     sed -n '/^struct MonitorContext {/,/^}/p' Sources/MonitorTools.swift
     grep -q 'func screensDidWake()' "$source" && echo 'func wakeScreens() { World.app?.screensDidWake() }' || echo 'func wakeScreens() { World.app?.screensAsleep = false }'
+    grep -q 'func savedPresetIsOff()' "$source" || echo 'extension App { func savedPresetIsOff() -> Bool { presetWaitsForOtherApp } }'
     sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p; /^func isOurVirtualDisplay(/,/^}/p' "$source"
     cat Tests/displays/cases.swift
 } > "$work/main.swift"

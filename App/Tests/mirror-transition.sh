@@ -22,8 +22,8 @@ struct UserDefaults {
     static var autoApply = true
     func bool(forKey: String) -> Bool { Self.autoApply }
     func string(forKey: String) -> String? { "g9-57-4800x1350" }
-    static var failures = 0
-    func integer(forKey: String) -> Int { Self.failures }
+    func integer(forKey: String) -> Int { 0 }
+    func object(forKey: String) -> Any? { nil }
     func set(_ value: Any, forKey: String) {}
 }
 struct DispatchQueue {
@@ -62,9 +62,10 @@ func CGDisplayMirrorsDisplay(_ id: UInt32) -> UInt32 { mirrorSource }
 final class Setup {
     var setupGeneration = 0, currentVirtualID: UInt32 = 0, targetExternalDisplayID: UInt32 = 0
     var isActive = false, isRestarting = false, isSettingUp = false, wasDisconnected = false
-    var pickedMonitor: UInt32?, presetWaitsForOtherApp = false
+    var presetWaits = false, failedSetups = 0, setupDropouts = 0, needsNewConnection = false, monitorMissingSince: Date?
     var currentPresetName = ""
-    let kMirrorFailureCountKey = "failures", kWasDisconnectedKey = "disconnected", maxMirrorRetries = 3
+    let kWasDisconnectedKey = "disconnected", maxMirrorRetries = 3, maxSetupDropouts = 6
+    let kBoundMonitorVendorKey = "vendor"
     let kAutoApplyOnConnectKey = "auto", kLastPresetKey = "preset"
     func scheduleDisconnectConfirmation() {}
     func repinIfDeepMirrorFormed() {}
@@ -93,8 +94,11 @@ final class Setup {
     func stopWaitingForMonitor() { wasDisconnected = false }
     func saveCurrentPreset(_ name: String) {}
     func migratePresetName(_ name: String) -> String { name }
-    func saveMonitorFingerprint(_ id: UInt32) {}
+    func monitorIdentity(_ id: UInt32) -> (vendor: Int, model: Int, serial: Int) { (1, 2, 3) }
+    func saveMonitorFingerprint(_ monitor: (vendor: Int, model: Int, serial: Int)) {}
+    func displayMatchesSavedFingerprint(_ id: UInt32) -> Bool { true }
     func takeTheG9(for config: PresetConfig) {}
+    func monitorContext() -> MonitorContext { MonitorContext() }
     var repinned: Double?
     func scheduleAdaptiveSyncRepin(target: UInt32, rate: Double) { repinned = rate }
     func reassertPreferencesAfterSetup() {}
@@ -137,12 +141,15 @@ final class Setup {
     // A game in full screen that captured the monitor. See displays.sh.
     var monitorIsCaptured = false
     func anotherAppHoldsADisplay() -> Bool { monitorIsCaptured }
-    func restoreAfterOtherApp() { waitForMonitor() }
+    func restoreLater() { waitForMonitor() }
+    func forgetFailedSetups() { setupDropouts = 0; needsNewConnection = false }   // the case "third failure" keeps its count
+    func lookForNewConnection() {}
     func endMirrorOnOtherDisplays() {}
 SWIFT
-sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
+sed -En '/^    (@objc )?func (handleDisplayConfigurationChange|applyPreset|applyPickedPreset|assessDisplayStateAfterWake|waitForMonitor|restorePreset|removeDisplayOfReplacedSetup|createVirtualDisplayAsync|performMirror|finishSetup|panelStillMatches|handleStreamStopped|finishStreamFallback|scheduleStreamFallbackLook)\(/,/^    }/ { s/@objc //; p; }' Sources/HiDPIDisplayApp.swift
 echo '}'
 sed -n '/^struct PresetConfig {/,/^}/p; /^let presetConfigs:/,/^]/p' Sources/HiDPIDisplayApp.swift
+sed -n '/^struct MonitorContext {/,/^}/p' Sources/MonitorTools.swift
 cat <<'SWIFT'
 var failures = 0, checks = 0
 for wake in [true, false] {
@@ -155,9 +162,9 @@ for wake in [true, false] {
         manager.pinned = nil
         manager.destroyed = nil
         UserDefaults.autoApply = change != "manual"
-        UserDefaults.failures = change == "third failure" ? 2 : 0
         let retries = UserDefaults.autoApply && change != "third failure"
         let app = Setup()
+        app.failedSetups = change == "third failure" ? 2 : 0
         if change == "unknown" { app.size = nil }
         app.stream = change.hasPrefix("stream")
         app.streamStarts = change == "stream"

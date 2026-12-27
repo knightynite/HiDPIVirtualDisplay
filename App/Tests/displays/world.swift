@@ -26,12 +26,12 @@ enum Clock {
         now = end
     }
 }
-struct Date: Comparable {
+/// Without >= and ==, as the app must not use them: the first betas of macOS 27.2 miss such a function.
+struct Date {
     var time = Clock.now
-    static let distantPast = Date(time: -1e12)
+    static let distantPast = Date(time: -1e12), distantFuture = Date(time: 1e12)
     func addingTimeInterval(_ seconds: Double) -> Date { Date(time: time + seconds) }
     func timeIntervalSince(_ other: Date) -> Double { time - other.time }
-    static func < (a: Date, b: Date) -> Bool { a.time < b.time }
 }
 struct DispatchTime {
     var time: Double
@@ -69,9 +69,9 @@ final class UserDefaults {
 struct NSMenuItem { let representedObject: Any? }
 struct StatusWindowController {
     static let shared = StatusWindowController()
-    func show(message: String) {}
-    func updateStatus(_ message: String) {}
-    func hide() {}
+    func show(message: String) { World.window = message; World.windowOpened = Clock.now; World.windows += 1 }
+    func updateStatus(_ message: String) { if World.window != nil { World.window = message } }
+    func hide() { World.window = nil }
 }
 var logLines: [String] = []
 var showLog = false
@@ -87,6 +87,8 @@ struct Display {
     var id: UInt32, name: String, vendor: UInt32, model: UInt32, serial: UInt32
     var width = 2560, height = 1440              // size on the desktop, in points
     var native = CGSize(width: 3840, height: 2160), rate = 60.0, widthInMM = 600.0
+    var nativeRates: [Double]?                   // of the native size, when they do not include the rate now
+    var modeWithoutMirror: (Int, Int)?           // a mode with fewer pixels than the native size
     var builtIn = false
     var deepMirror = false                       // macOS takes it out of the display list in the mirror
     var x = 0, y = 0, online = true, mirrors: UInt32 = 0
@@ -103,6 +105,13 @@ enum World {
     static var virtualDisplaysEndAtOnce = true   // or only with the process
     static var mirrorFails: Set<String> = []
     static var mirrorFailures = 0                // the next n attempts fail
+    static var heldOutOfMirror: Set<String> = [] // by another app: macOS accepts a mirror, and nothing changes (measured with a replay of PowerPoint's calls)
+    static var creationFailures = 0              // the next n virtual displays are not made
+    static var creationFailsWithOldOne = false   // while a virtual display of an earlier process is still there (measured on macOS 27.2.1 with the displays asleep)
+    static var creationTakesMonitorAway = 0.0    // each new virtual display takes the G9 away for so long
+    static var failureTakesMonitorAway = 0.0     // and so does each mirror that fails
+    static var mirrorLasts = 0.0, mirrorEndIsTold = true     // each mirror ends by itself after so long, 0 = never
+    static var creations = 0, panelModes: [String] = []
     static var refusalsAreChanges = false        // an attempt that fails sets the mode of the monitor and sets it back
     static var modeCorrectionWorks = true
     static var starts = 0
@@ -110,6 +119,10 @@ enum World {
     static var placementsDuringOtherApp = 0, placementsAsleep = 0, placements = 0, overlaps: [String] = []
     static var oldMirror: String?                // macOS remembers a mirror on this display for the time without the G9 (measured on macOS 27.2.1)
     static var mirrorsEnded: [String] = []       // by the app
+    static var window: String?, windowOpened = 0.0, windows = 0      // the small window with the status
+    static var leavesListInCall = false          // a display with deepMirror: in the call and not 3 s later. Nobody has seen it
+    static var asMeasured = false                // see notifyMirror, placeholder and mirrorAgain
+    static var inHandler = false, inMirrorBefore: [String: String] = [:]
     // The layout that macOS picks when the set of displays changes. It is not the user's.
     static var macOSLayout: () -> Void = defaultLayout
 
@@ -117,7 +130,9 @@ enum World {
         displays = []; app = nil; nextVirtualID = 100; notifications = [0.1]; virtualDisplaysEndAtOnce = true
         mirrorFails = []; mirrorFailures = 0; refusalsAreChanges = false; modeCorrectionWorks = true; starts = 0; mirrorCalls = []; mirrorAttempts = 0
         placementsDuringOtherApp = 0; placementsAsleep = 0; placements = 0; overlaps = []; macOSLayout = defaultLayout
-        oldMirror = nil; mirrorsEnded = []
+        oldMirror = nil; mirrorsEnded = []; window = nil; windows = 0; leavesListInCall = false; inHandler = false; inMirrorBefore = [:]
+        heldOutOfMirror = []; creationFailures = 0; creationFailsWithOldOne = false; creationTakesMonitorAway = 0; creations = 0; panelModes = []
+        failureTakesMonitorAway = 0; mirrorLasts = 0; mirrorEndIsTold = true
         logLines = []
         Clock.events = []; Clock.process += 1
     }
@@ -137,7 +152,31 @@ enum World {
     }
     static func notify(_ why: String) {
         note("macOS", why)
-        for delay in notifications { Clock.after(delay, process: 0) { app?.handleDisplayConfigurationChange() } }
+        for delay in notifications { Clock.after(delay, process: 0) { tellTheApp() } }
+    }
+    static func tellTheApp() { let outer = inHandler; inHandler = true; app?.handleDisplayConfigurationChange(); inHandler = outer }
+
+    // Three things that the logs of a Mac with a 57" G9 show (macOS 27.2).
+    /// The change by a mirror is told inside the call of the app (19 of 19 setups). It is told later when the app makes the call in the handler of a change (4 of 4).
+    static func notifyMirror(_ why: String) {
+        guard asMeasured, !inHandler, !notifications.isEmpty else { return notify(why) }
+        note("macOS", why); tellTheApp()
+    }
+    /// Without another display, one without an identity is in the list.
+    static func placeholder() {
+        displays.removeAll { $0.name == "placeholder" }
+        guard asMeasured, displays.isEmpty else { return }
+        nextVirtualID += 1
+        displays.append(Display(id: nextVirtualID, name: "placeholder", vendor: 0x756E6B6E, model: 0x717, serial: 0, width: 1920, height: 1080, native: CGSize(width: 1920, height: 1080), widthInMM: 677))
+    }
+    /// A monitor that left in the mirror is in the mirror of a new virtual display again, when the same displays are there. Not after the app ended the mirror.
+    /// A return to the same virtual display is the choice of the case, see mirrorBack. In the log, the G9 was in the mirror by itself 26 of 28 times.
+    static var setOfDisplays: String { displays.map { $0.name }.sorted().joined(separator: "+") }
+    static func mirrorAgain(_ virtual: UInt32) {
+        guard asMeasured, let name = inMirrorBefore[setOfDisplays], let i = displays.firstIndex(where: { $0.name == name && $0.online && $0.mirrors == 0 }),
+              !someCaptured, !mirrorFails.contains(name), !heldOutOfMirror.contains(name) else { return }
+        displays[i].mirrors = virtual
+        note("macOS", "\(name) is in the mirror of the new virtual display by itself")
     }
     static func bounds(_ id: UInt32) -> CGRect {
         guard let i = index(id) else { return .zero }
@@ -155,14 +194,19 @@ enum World {
         d.mirrors = mirrorBack ? named("virtual")?.id ?? 0 : 0
         if d.name == "G9", let name = oldMirror { change(name) { $0.mirrors = 0 } }     // macOS remembers each set of displays for itself
         if let i = index(d.id) { displays[i] = d } else { displays.append(d) }
-        macOSLayout()
+        placeholder(); macOSLayout()
         notify("+ \(d.name)\(mirrorBack ? ", macOS puts the mirror back" : "")")
     }
     static func unplug(_ names: String...) {
         displays.removeAll { names.contains($0.name) }
-        macOSLayout()
+        placeholder(); macOSLayout()
         notify("- \(names.joined(separator: ", "))")
         Clock.after(0.2, process: 0) { repeatOldMirror() }
+    }
+    static func dropOut(after delay: Double, for seconds: Double) {
+        guard seconds > 0, let g9 = named("G9") else { return }
+        Clock.after(delay, process: 0) { unplug("G9") }
+        Clock.after(delay + seconds, process: 0) { plug(g9) }
     }
     static func repeatOldMirror() {
         guard let name = oldMirror, let i = displays.firstIndex(where: { $0.name == name && $0.online && $0.mirrors == 0 }),
@@ -188,12 +232,12 @@ enum World {
     }
     static func endApp() {
         note("macOS", "=== end of the app")
-        app = nil
+        app = nil; window = nil
         Clock.process += 1
-        let gone = displays.filter { $0.vendor == 0x1234 }.map { $0.id }
+        let gone = displays.filter { $0.vendor == 0x1234 && $0.name != "old virtual" }.map { $0.id }      // macOS removes that one later
         displays.removeAll { gone.contains($0.id) }
         for i in displays.indices where gone.contains(displays[i].mirrors) { displays[i].mirrors = 0; displays[i].online = true }
-        macOSLayout()
+        placeholder(); macOSLayout()
     }
 
     // what the tests look at
@@ -224,7 +268,8 @@ func CGDisplayBounds(_ id: UInt32) -> CGRect { World.bounds(id) }
 func CGMainDisplayID() -> UInt32 { World.visible.first { $0.x == 0 && $0.y == 0 }?.id ?? 0 }
 struct Mode { let width: Int, height: Int, pixelWidth: Int, pixelHeight: Int, refreshRate: Double }
 func DisplayMode(_ id: UInt32) -> Mode? {
-    display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width),
+    if let d = display(id), let own = d.modeWithoutMirror, d.mirrors == 0 { return Mode(width: own.0, height: own.1, pixelWidth: own.0, pixelHeight: own.1, refreshRate: d.rate) }
+    return display(id).map { Mode(width: $0.width, height: $0.height, pixelWidth: $0.sizeOfOtherApp.map { 2 * $0.0 } ?? Int($0.native.width),
                              pixelHeight: $0.sizeOfOtherApp.map { 2 * $0.1 } ?? Int($0.native.height), refreshRate: $0.rate) }
 }
 func VDMDisplayIsCaptured(_ id: UInt32) -> Bool { display(id)?.captured == true }
@@ -274,32 +319,40 @@ final class VirtualDisplayManager {
         for i in World.displays.indices where World.displays[i].mirrors != 0 {
             World.displays[i].mirrors = 0; World.displays[i].online = true; changed = true
         }
-        if changed { World.notify("the app ends the mirror") }
+        if changed { World.inMirrorBefore[World.setOfDisplays] = nil; World.notify("the app ends the mirror") }
     }
     /// macOS remembers the new state for these displays.
     func stopMirroring(forDisplay id: UInt32) -> Bool {
         guard !World.someCaptured, let i = World.index(id), World.displays[i].mirrors != 0 else { return false }
         World.displays[i].mirrors = 0
-        World.mirrorsEnded.append(World.displays[i].name)
+        World.mirrorsEnded.append(World.displays[i].name); World.inMirrorBefore[World.setOfDisplays] = nil
         if World.displays[i].name == World.oldMirror && !World.displays.contains(where: { $0.vendor == 0x4C2D }) { World.oldMirror = nil }
         World.macOSLayout()
         World.notify("the app ends the mirror of \(World.displays[i].name)")
         return true
     }
-    func destroyAllVirtualDisplays() { for d in World.displays where d.vendor == 0x1234 { destroyVirtualDisplay(d.id) } }
+    func destroyAllVirtualDisplays() { for d in World.displays where d.vendor == 0x1234 && d.name != "old virtual" { destroyVirtualDisplay(d.id) } }
     func destroyVirtualDisplay(_ id: UInt32) {
         guard World.virtualDisplaysEndAtOnce, World.index(id) != nil else { return }
         World.displays.removeAll { $0.id == id }
         for i in World.displays.indices where World.displays[i].mirrors == id { World.displays[i].mirrors = 0; World.displays[i].online = true }
-        World.macOSLayout()
+        World.placeholder(); World.macOSLayout()
         World.notify("the virtual display is gone")
     }
     func createVirtualDisplay(withWidth width: UInt32, height: UInt32, ppi: UInt32, hiDPI: Bool, name: String,
                               refreshRate: Double, matchingDisplay: UInt32) -> UInt32 {
+        World.creations += 1
+        quietly { destroyAllVirtualDisplays() }     // the real function also starts with that
+        if World.creationFailures > 0 || (World.creationFailsWithOldOne && World.named("old virtual") != nil) {
+            World.creationFailures = max(0, World.creationFailures - 1)
+            note("macOS", "no virtual display")
+            return 0
+        }
+        World.dropOut(after: 0.5, for: World.creationTakesMonitorAway)
         World.nextVirtualID += 1
         World.displays.append(Display(id: World.nextVirtualID, name: "virtual", vendor: 0x1234, model: 0x5678, serial: 0x4731,
-                                      width: Int(width) / (hiDPI ? 2 : 1), height: Int(height) / (hiDPI ? 2 : 1), rate: refreshRate))
-        World.macOSLayout()
+                                      width: Int(width) / (hiDPI ? 2 : 1), height: Int(height) / (hiDPI ? 2 : 1), native: CGSize(width: Int(width), height: Int(height)), rate: refreshRate))
+        World.placeholder(); World.mirrorAgain(World.nextVirtualID); World.macOSLayout()
         World.notify("+ virtual display \(World.nextVirtualID)")
         return World.nextVirtualID
     }
@@ -310,13 +363,25 @@ final class VirtualDisplayManager {
         if World.mirrorFails.contains(name) || World.mirrorFailures > 0 || World.someCaptured {
             World.mirrorFailures = max(0, World.mirrorFailures - 1)
             note("macOS", "the mirror to \(name) fails")
-            if World.refusalsAreChanges && World.mirrorAttempts < 400 { World.notify("the mode of \(name) was changed and changed back") }   // an end also for code that never makes a pause
+            World.dropOut(after: 0.3, for: World.failureTakesMonitorAway)
+            if World.refusalsAreChanges && World.mirrorAttempts < 400 { World.notifyMirror("the mode of \(name) was changed and changed back") }   // an end also for code that never makes a pause
             return false
         }
-        World.displays[t].mirrors = source
+        if World.heldOutOfMirror.contains(name) { note("macOS", "a mirror to \(name) is accepted, and nothing changes"); return true }
+        World.displays[t].mirrors = source; World.inMirrorBefore[World.setOfDisplays] = name
+        if World.leavesListInCall && World.displays[t].deepMirror { World.displays[t].online = false }
         World.mirrorCalls.append((Clock.now, name))
-        World.notify("\(name) mirrors the virtual display")
-        if World.displays[t].deepMirror {
+        World.notifyMirror("\(name) mirrors the virtual display")
+        if World.mirrorLasts > 0 {
+            let call = World.mirrorCalls.count
+            Clock.after(World.mirrorLasts, process: 0) {
+                guard World.mirrorCalls.count == call, World.named(name)?.mirrors == source else { return }
+                World.change(name) { $0.mirrors = 0 }
+                World.macOSLayout()
+                if World.mirrorEndIsTold { World.notify("the mirror ends") } else { note("macOS", "the mirror ends, and nobody is told") }
+            }
+        }
+        if display(target)?.deepMirror == true {
             Clock.after(3, process: 0) {
                 guard let i = World.index(target), World.displays[i].mirrors == source, World.displays[i].online else { return }
                 World.displays[i].online = false
@@ -325,7 +390,11 @@ final class VirtualDisplayManager {
         }
         return true
     }
-    func setPanelMode(_ id: UInt32, pointWidth: Int, pointHeight: Int, pixelWidth: Int, pixelHeight: Int, atRate: Double) -> Bool { display(id)?.online == true }
+    func setPanelMode(_ id: UInt32, pointWidth: Int, pointHeight: Int, pixelWidth: Int, pixelHeight: Int, atRate: Double) -> Bool {
+        guard let d = display(id), d.online else { return false }
+        World.panelModes.append(d.name)
+        return true
+    }
     func displayHasAdaptiveSync(_ id: UInt32) -> Bool { display(id)?.deepMirror ?? false }
     func reassertFixedMode(onDisplay: UInt32, atRate: Double) -> Bool { true }
     func displaySupportsHDR(_ id: UInt32) -> Bool { false }
@@ -341,10 +410,11 @@ final class App {
     var boundPanelHasAdaptiveSync = false, boundPanelPinRate = 0.0, boundPanelNativeWidth = 0, boundPanelNativeHeight = 0
     var saveArrangementTimer: Timer?, suppressArrangementSaveUntil: Date = .distantPast
     var arrangementRestorePending = false, arrangementRestoreRequests = 0, arrangementWaitLogged = false
-    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0, mirrorRefusals: [Date] = []
+    var mirroredPanelHasVirtualSize = false, lastArrangementKey: String?, monitorWasAway = false, looksWithoutMirror = 0, attachTimes: [Date] = []
     var virtualDisplayConfig: PresetConfig?, virtualModeFixTimes: [Date] = []
     var secondCopyMessageIsOpen = false, panelOwnModeNote: (UInt32, Int, Int, Int, String)?
-    var presetWaitsForOtherApp = false, looksWithoutMonitor = 0, pickedMonitor: UInt32?
+    var presetWaits = false, looksWithoutMonitor = 0, failedSetups = 0, setupDropouts = 0, needsNewConnection = false, newConnections = 0, monitorMissingSince: Date?
+    var presetWaitsForOtherApp = false, pickedMonitor: UInt32?, mirrorRefusals: [Date] = []      // in 1.3.1
     // The parts that this test does not look at.
     var streamActive = false, streamFallbackPending = false, streamSavedPanelMode: Int?
     func streamWanted() -> Bool { false }
@@ -363,7 +433,7 @@ final class App {
     }
     func presetUsesPanelOwnMode(_ config: PresetConfig, panel: UInt32) -> Bool { config.logicalWidth == 3840 && config.logicalHeight == 1080 }
     func getDisplayRefreshRate(_ id: UInt32) -> Double { display(id)?.rate ?? 60 }
-    func nativeRefreshRates(_ id: UInt32, includingVRR: Bool = false) -> [Double] { display(id).map { [$0.rate] } ?? [] }
+    func nativeRefreshRates(_ id: UInt32, includingVRR: Bool = false) -> [Double] { display(id).map { $0.nativeRates ?? [$0.rate] } ?? [] }
     func nativePixelSize(_ id: UInt32) -> CGSize? { display(id)?.online == true ? display(id)?.native : nil }
     @discardableResult func logPanelModeSummary(_ id: UInt32) -> CGSize? { nativePixelSize(id) }
     func stopDisplayChangeMonitoring() {}
