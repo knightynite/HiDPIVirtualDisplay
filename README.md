@@ -34,7 +34,7 @@ brew trust knightynite/g9-helper
 
 ### Manual
 
-Grab [`G9.Helper-v1.3.1.dmg`](https://github.com/knightynite/HiDPIVirtualDisplay/releases/download/v1.3.1/G9.Helper-v1.3.1.dmg) from [Releases](https://github.com/knightynite/HiDPIVirtualDisplay/releases), open it, drag to Applications.
+Grab [`G9.Helper-v1.3.2.dmg`](https://github.com/knightynite/HiDPIVirtualDisplay/releases/download/v1.3.2/G9.Helper-v1.3.2.dmg) from [Releases](https://github.com/knightynite/HiDPIVirtualDisplay/releases), open it, drag to Applications.
 
 To update, with the DMG or with Homebrew, quit G9 Helper from its menu first and open it again after the update. On macOS 27, an old version can open again by itself after you quit it. Quit it one more time then. If you open the new version while the old one runs, a message tells you to quit the old one. After an update with Homebrew, this message does not come. **Quit** clears the active preset, so choose your preset again.
 
