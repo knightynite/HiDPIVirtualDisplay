@@ -26,6 +26,8 @@ Should work with any external display, though it was built for the G9.
 brew install knightynite/g9-helper/g9-helper
 ```
 
+You need the long name only for the first installation. It has the GitHub user, the tap and the app. After that, use the short name, for example `brew upgrade --cask g9-helper`.
+
 Recent Homebrew versions refuse third-party taps until you mark them trusted. If `brew install` or `brew upgrade` stops with an "untrusted tap" error, run this once and try again:
 
 ```bash
