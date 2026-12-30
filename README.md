@@ -23,10 +23,12 @@ Should work with any external display, though it was built for the G9.
 ### Homebrew
 
 ```bash
-brew install knightynite/g9-helper/g9-helper
+brew install knightynite/tap/g9-helper
 ```
 
 Use the long name for the first installation. It has the GitHub user, the tap and the app, and Homebrew then trusts this app. After that, the short name is enough, for example `brew upgrade --cask g9-helper`.
+
+Until December 30, 2026, the tap had the name `knightynite/g9-helper`. If you installed the app from there, your updates still work. Do not add the new tap too, because the short name then stops with an error about "multiple taps".
 
 Homebrew 6 and later refuses third-party taps until you mark them trusted. If you installed the app with an older Homebrew, the short name stops with an "untrusted tap" error. Run this once and try again:
 
